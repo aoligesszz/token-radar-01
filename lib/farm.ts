@@ -253,6 +253,14 @@ function feesFor(chain: string): { setup: string; weekly: string } {
 /** Chains whose per-transaction fees sit between mainnet and the near-free tier. */
 const MID_FEE_CHAINS: ReadonlySet<string> = new Set(['BNB Chain', 'BSC', 'Avalanche', 'Polygon', 'Fantom', 'Cronos', 'Celo', 'Moonbeam']);
 
+function numericFeesFor(chain: string): { setup_usd: number; weekly_usd: number } {
+  if (chain === 'Ethereum') return { setup_usd: 16, weekly_usd: 6 };
+  if (chain === 'Bitcoin' || chain === 'Lightning Network') return { setup_usd: 3, weekly_usd: 2 };
+  if (chain === 'Stellar' || chain === 'Ripple') return { setup_usd: 0.5, weekly_usd: 0.25 };
+  if (MID_FEE_CHAINS.has(chain)) return { setup_usd: 3.5, weekly_usd: 1 };
+  return { setup_usd: 1, weekly_usd: 0.5 };
+}
+
 /** The core action of each playbook, written for the protocol, chain and asset it is given. */
 const CORE_ACTION: Record<Playbook, (name: string, chain: string, capital: number, asset: string) => string> = {
   lending: (name, chain, capital, asset) => `Supply $${capital} of ${asset} to ${name} on ${chain}, then borrow a small amount against it and repay, so both sides of the market see the wallet.`,
@@ -448,11 +456,96 @@ function holdDaysFor(age: number | null): number {
 const WINDOW_NOTE =
   'The window is this plan’s own rule, set by the protocol’s age (60 days under six months old, 45 under a year, 30 beyond); the protocol publishes no such requirement.';
 
-/**
- * A protocol's farm plan: six steps, each an action with a cost and a time,
- * derived from the protocol's own record and nothing else.
- */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+/** Structured summary metadata of a protocol's farm plan for dashboard display, economics and CSV export. */
+export interface FarmMeta {
+  chain: string;
+  asset: string;
+  capital_usd: number;
+  hold_days: number;
+  setup_fee: string;
+  weekly_fee: string;
+  setup_gas_usd: number;
+  weekly_gas_usd: number;
+  setup_hours: number;
+  weekly_hours: number;
+  playbook: Playbook;
+}
+
+export interface EconParams {
+  deposit: number;
+  drop_pct: number;
+  horizon_wk: number;
+  tbill_apr: number;
+  hurdle_hr: number;
+}
+
+export const ECON_DEFAULTS: EconParams = {
+  deposit: 10000,
+  drop_pct: 7.0,
+  horizon_wk: 12,
+  tbill_apr: 0.04,
+  hurdle_hr: 25,
+};
+
+export interface FarmEconomics {
+  slice_share: number;
+  expected_drop_usd: number;
+  fees_usd: number;
+  tbill_usd: number;
+  hours: number;
+  net_cash_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  breakeven_drop_pct: number | null;
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+}
+
+export function farmEconomics(
+  impliedUsd: number,
+  tvlUsd: number,
+  tokenOdds: number,
+  fm: FarmMeta,
+  opts: EconParams = ECON_DEFAULTS,
+): FarmEconomics {
+  const slice = opts.deposit / (tvlUsd + opts.deposit);
+  const expectedDrop = impliedUsd * tokenOdds * (opts.drop_pct / 100) * slice;
+  const feesUsd = fm.setup_gas_usd + fm.weekly_gas_usd * opts.horizon_wk;
+  const tbillUsd = opts.deposit * opts.tbill_apr * (opts.horizon_wk / 52);
+  const hours = fm.setup_hours + fm.weekly_hours * opts.horizon_wk;
+  const netCash = expectedDrop - feesUsd;
+  const netUsd = expectedDrop - feesUsd - tbillUsd;
+  const netPerHour = hours > 0 ? netUsd / hours : 0;
+  const denom = impliedUsd * tokenOdds * slice;
+  const beDrop = denom > 0 ? ((feesUsd + tbillUsd) / denom) * 100 : null;
+  const verdict: 'FARM' | 'THIN' | 'SKIP' =
+    netUsd > 0 && netPerHour >= opts.hurdle_hr ? 'FARM' : netCash > 0 ? 'THIN' : 'SKIP';
+  return {
+    slice_share: slice,
+    expected_drop_usd: Math.round(expectedDrop * 100) / 100,
+    fees_usd: Math.round(feesUsd * 100) / 100,
+    tbill_usd: Math.round(tbillUsd * 100) / 100,
+    hours: Math.round(hours * 100) / 100,
+    net_cash_usd: Math.round(netCash * 100) / 100,
+    net_usd: Math.round(netUsd * 100) / 100,
+    net_per_hour: Math.round(netPerHour * 100) / 100,
+    breakeven_drop_pct: beDrop === null ? null : Math.round(beDrop * 1000) / 1000,
+    verdict,
+  };
+}
+
+interface FarmPlanContext {
+  book: Playbook;
+  capital: number;
+  hold: number;
+  bridgeSource: string | null;
+  bridgeDest: string | undefined;
+  chain: string;
+  workingChain: string;
+  asset: string;
+  fees: { setup: string; weekly: string };
+}
+
+function farmPlanContext(p: SnapshotProtocol, age: number | null): FarmPlanContext {
   const rawBook = playbookFor(p.category);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -480,8 +573,39 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       : rawBook === 'dex' && SUBNET_STAKING_CHAINS.has(chain)
         ? 'subnet'
         : rawBook;
+  const workingChain = book === 'chain' && bridgeDest !== undefined ? `${chain} -> ${bridgeDest}` : chain;
   const asset = book === 'privacy' ? (NATIVE_ASSET.get(chain) ?? assetFor(chain)) : assetFor(chain);
   const fees = feesFor(chain);
+  return { book, capital, hold, bridgeSource, bridgeDest, chain, workingChain, asset, fees };
+}
+
+/** Structured farm summary derived identically to farmSteps() for UI cards, economics and CSV export. */
+export function farmMeta(p: SnapshotProtocol, age: number | null): FarmMeta {
+  const ctx = farmPlanContext(p, age);
+  const numFees = numericFeesFor(ctx.chain);
+  const weeklyHrs = ctx.book === 'privacy' ? 0 : 1 / 6;
+  const weeklyGas = ctx.book === 'privacy' ? 0 : numFees.weekly_usd;
+  return {
+    chain: ctx.workingChain,
+    asset: ctx.asset,
+    capital_usd: ctx.capital,
+    hold_days: ctx.hold,
+    setup_fee: ctx.fees.setup,
+    weekly_fee: ctx.fees.weekly,
+    setup_gas_usd: numFees.setup_usd,
+    weekly_gas_usd: weeklyGas,
+    setup_hours: 0.5,
+    weekly_hours: Math.round(weeklyHrs * 1e4) / 1e4,
+    playbook: ctx.book,
+  };
+}
+
+/**
+ * A protocol's farm plan: six steps, each an action with a cost and a time,
+ * derived from the protocol's own record and nothing else.
+ */
+export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+  const { book, capital, hold, bridgeSource, bridgeDest, chain, asset, fees } = farmPlanContext(p, age);
   const multiChain =
     p.chains.length > 1
       ? book === 'chain' && bridgeDest !== undefined

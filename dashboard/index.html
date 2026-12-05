@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Launch Radar — pre-token protocols ranked by implied value</title>
+<title>Launch Radar — pre-token protocols ranked by implied value &amp; farm EV</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -12,19 +12,26 @@
     <span class="sweep" aria-hidden="true"></span>
     <div>
       <h1>LAUNCH&nbsp;RADAR</h1>
-      <p class="sub">Pre-token protocols ranked by what their launch would be worth · model <span id="modelver"></span> · every figure derived from the sealed snapshot itself</p>
+      <p class="sub">Pre-token protocols ranked by implied launch value · model <span id="modelver"></span> · sublinear TVL^β + two-stage shrinkage + peer token odds + live farm economics</p>
     </div>
   </div>
   <div class="topmeta" id="topmeta"></div>
-  <nav class="tabs" aria-label="Views">
-    <a href="#board" data-tab="board">Board</a>
-    <a href="#method" data-tab="method">Methodology</a>
-  </nav>
+  <div class="navrow">
+    <nav class="tabs" aria-label="Views">
+      <a href="#board" data-tab="board">Board</a>
+      <a href="#method" data-tab="method">Methodology</a>
+    </nav>
+    <div class="top-actions">
+      <button id="pal-btn" class="btn pal-btn" type="button" title="Command palette (Ctrl/Cmd+K or /)">⌘K Palette</button>
+    </div>
+  </div>
 </header>
 <main id="view" aria-busy="true"></main>
 <footer class="foot">
-  <p>Implied value is this board's claim about what a launch would be worth if it happened — it is not a prediction that a launch will happen, or when. Screening, calibration and scoring all read one sealed snapshot; nothing outside it is used.</p>
+  <p>Implied value is what a launch would be worth if it happened; token odds reflect peers' historical record, not a prediction. Every parameter, LOO/walk-forward test and farm calculation reads one sealed snapshot with zero network calls.</p>
 </footer>
+<div id="pal-root"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script src="../data.js"></script>
 <script src="app.js"></script>
 </body>
