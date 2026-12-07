@@ -1,28 +1,28 @@
-// The radar-4.0 valuation & odds model: sublinear size power-law (TVL^beta)
-// + two-stage empirical-Bayes category residual shrinkage + peer-record token
-// launch odds, with every parameter fitted and dual-tested (LOO + walk-forward)
+// The radar-5.0 valuation & odds model: sublinear size power-law (TVL^beta)
+// + two-stage empirical-Bayes category residual shrinkage + principled
+// evidence discounting toward prior (centered at deeply measured ref_n=14)
+// + evidence-widened uncertainty intervals + 200-refit bootstrap rank ranges
+// + peer-record token launch odds, fitted and dual-tested (LOO + walk-forward)
 // solely from the sealed snapshot.
 //
 //   implied_if_launch = base_100m * (TVL / 1e8)^beta * exp(stage1_cat) * evidence_factor(n)
 //
-// Compared to linear radar-3.1 (v6/v7), radar-4.0 replaces linear TVL scaling
-// with an empirical log-log power law (mcap ~ TVL^beta) because mega-TVL
-// curators scale sublinearly with deposits, cutting out-of-sample median error
-// roughly in half while keeping v6/v7's two-stage empirical-Bayes category
-// shrinkage and zero measured-category inversion guarantee.
-//
-// Token launch odds are fitted via L2-regularized logistic regression on 392
-// dated screened peers (using age, shrunk category token share, log TVL, and
-// 7d growth — keeping only terms that improve both 10-fold CV and walk-forward
-// Brier score). Token odds reflect the peers' historical record, never a claim
-// that a protocol will launch, and stand beside implied value as expected-drop
-// input for farm economics.
+// Compared to radar-4.0 (v8), radar-5.0 adds:
+//   1) Winsorized category-mean shrinkage gated on unique comparable count
+//      plus centered evidence discounting (n >= 14 receives 1.000x, while
+//      sparse/no-comps tiers discount toward the prior with 0 inversions).
+//   2) Empirical evidence-widened predictive bands: interval log-width scales
+//      with sqrt(1 + gamma * k/(n+k)), where gamma is fitted from LOO sparse
+//      vs measured MAD ratios, validated via strictly nested LOO and
+//      expanding-window walk-forward Range Honesty.
+//   3) Deterministic 200-refit bootstrap over the 92 live comparables to
+//      compute per-row P10-P90 / P25-P75 rank intervals and boot SE(log).
 
 import { isComparable, type Screening, type Snapshot, type SnapshotProtocol } from './screening.ts';
 import { farmSteps, stepText } from './farm.ts';
 
 /** Model label carried by board rows and dashboard. */
-export const MODEL_VERSION = 'radar-4.0';
+export const MODEL_VERSION = 'radar-5.0';
 
 /** Minimum comparables for a category to count as empirically measured. */
 const MEASURED_MIN_COMPS = 5;
@@ -31,6 +31,9 @@ export interface ModelConstants {
   shrink_k: number;
   evidence_k: number;
   evidence_lambda: number;
+  evidence_ref_n: number;
+  bootstrap_runs: number;
+  bootstrap_seed: number;
   winsor_lo_p: number;
   winsor_hi_p: number;
   deviation_cap: number;
@@ -44,7 +47,10 @@ export interface ModelConstants {
 export const MODEL: ModelConstants = {
   shrink_k: 9,
   evidence_k: 3,
-  evidence_lambda: 1.6449,
+  evidence_lambda: 1.96,
+  evidence_ref_n: 14,
+  bootstrap_runs: 200,
+  bootstrap_seed: 0x52414435,
   winsor_lo_p: 0.1,
   winsor_hi_p: 0.9,
   deviation_cap: 4,
@@ -105,10 +111,45 @@ function confidenceFor(comps: number): CategoryConfidence {
   return 'measured';
 }
 
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function mad(values: readonly number[]): number {
+  const m = median(values);
+  if (m === null) return 0;
+  return median(values.map((v) => Math.abs(v - m))) ?? 0;
+}
+
 export function evidenceFactor(comps: number, categoryLogSd: number, model: ModelConstants): number {
   if (model.evidence_lambda <= 0) return 1;
-  const gapShare = model.evidence_k / (comps + model.evidence_k);
-  return Math.exp(-model.evidence_lambda * categoryLogSd * gapShare);
+  const refGap = model.evidence_ref_n > 0 ? model.evidence_k / (model.evidence_ref_n + model.evidence_k) : 0;
+  const gap = Math.max(0, model.evidence_k / (comps + model.evidence_k) - refGap);
+  return Math.exp(-model.evidence_lambda * categoryLogSd * gap);
+}
+
+export function evidenceWidthScale(comps: number, gamma: number, model: ModelConstants): number {
+  return Math.sqrt(1 + Math.max(0, gamma) * (model.evidence_k / (comps + model.evidence_k)));
+}
+
+export function fitEvidenceGamma(looErrs: readonly number[], looComps: readonly number[], model: ModelConstants = MODEL): number {
+  const meas: number[] = [];
+  const sparse: number[] = [];
+  for (let i = 0; i < looErrs.length; i++) {
+    if (looComps[i]! >= MEASURED_MIN_COMPS) meas.push(looErrs[i]!);
+    else if (looComps[i]! <= 1) sparse.push(looErrs[i]!);
+  }
+  if (meas.length < MEASURED_MIN_COMPS || sparse.length < MEASURED_MIN_COMPS) return 0.5;
+  const ratio = mad(sparse) / Math.max(1e-6, mad(meas));
+  // Reference scale is centered on measured tiers vs sparse tiers
+  const _ = model;
+  return Math.max(0, Math.min(2, ratio * ratio - 1));
 }
 
 export interface CategoryCalibration {
@@ -117,6 +158,7 @@ export interface CategoryCalibration {
   raw_factor: number | null;
   stage1_factor: number;
   evidence_factor: number;
+  width_scale: number;
   factor: number;
   confidence: CategoryConfidence;
   median_age_days: number | null;
@@ -129,6 +171,7 @@ export interface Calibration {
   base_100m: number;
   global_median_age_days: number | null;
   category_log_sd: number;
+  evidence_width_gamma: number;
   winsor_lo: number;
   winsor_hi: number;
   loo_q10: number;
@@ -146,7 +189,8 @@ interface SublinearFit {
   categoryLogSd: number;
   winsorLo: number;
   winsorHi: number;
-  catMap: Map<string, { comps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>;
+  catMap: Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>;
+  uCompsOf(p: SnapshotProtocol): number;
   predict(p: SnapshotProtocol): number;
 }
 
@@ -170,31 +214,37 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
   const wHi = percentile(rawRes, model.winsor_hi_p);
 
   const byCat = new Map<string, number[]>();
+  const uniqueByCat = new Map<string, Set<string>>();
   for (let i = 0; i < train.length; i++) {
     const c = train[i]!.category ?? 'Uncategorised';
     const adjLog = Math.log(softWinsor(rawRes[i]!, wLo, wHi));
     const list = byCat.get(c) ?? [];
     list.push(adjLog);
     byCat.set(c, list);
+    const u = uniqueByCat.get(c) ?? new Set<string>();
+    u.add(train[i]!.slug);
+    uniqueByCat.set(c, u);
   }
 
   const maxDev = Math.log(model.deviation_cap);
-  const pre = new Map<string, { comps: number; rawLog: number | null; s1Log: number }>();
+  const pre = new Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number }>();
   const measLogs: number[] = [];
   for (const [c, arr] of byCat) {
-    const med = median(arr);
-    const capped = med === null ? 0 : Math.min(maxDev, Math.max(-maxDev, med));
-    const s1Log = arr.length >= 2 ? (arr.length / (arr.length + model.shrink_k)) * capped : 0;
-    pre.set(c, { comps: arr.length, rawLog: med, s1Log });
-    if (arr.length >= MEASURED_MIN_COMPS) measLogs.push(s1Log);
+    const uCount = uniqueByCat.get(c)?.size ?? arr.length;
+    const meanLog = arr.length > 0 ? arr.reduce((s, v) => s + v, 0) / arr.length : null;
+    const capped = meanLog === null ? 0 : Math.min(maxDev, Math.max(-maxDev, meanLog));
+    const s1Log = uCount >= 2 ? (arr.length / (arr.length + model.shrink_k)) * capped : 0;
+    pre.set(c, { comps: arr.length, uniqueComps: uCount, rawLog: meanLog, s1Log });
+    if (uCount >= MEASURED_MIN_COMPS) measLogs.push(s1Log);
   }
   const categoryLogSd = sampleStdDev(measLogs) ?? Math.log(2) / 2;
 
-  const catMap = new Map<string, { comps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>();
+  const catMap = new Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>();
   for (const [c, info] of pre) {
-    const ev = useEv ? evidenceFactor(info.comps, categoryLogSd, model) : 1;
+    const ev = useEv ? evidenceFactor(info.uniqueComps, categoryLogSd, model) : 1;
     catMap.set(c, {
       comps: info.comps,
+      uniqueComps: info.uniqueComps,
       rawLog: info.rawLog,
       s1Log: info.s1Log,
       evFactor: ev,
@@ -210,6 +260,9 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
     winsorLo: wLo,
     winsorHi: wHi,
     catMap,
+    uCompsOf(p: SnapshotProtocol): number {
+      return catMap.get(p.category ?? 'Uncategorised')?.uniqueComps ?? 0;
+    },
     predict(p: SnapshotProtocol): number {
       const sizeVal = base100m * (p.tvl_usd / 1e8) ** beta;
       if (!useCat) return sizeVal;
@@ -223,7 +276,7 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
   };
 }
 
-/** Calibrate radar-4.0 size power-law, two-stage category shrinkage, LOO error quantiles & stop-loss from snapshot. */
+/** Calibrate radar-5.0 size power-law, evidence-discounted category shrinkage, LOO standardized quantiles & stop-loss from snapshot. */
 export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Calibration {
   const comps: SnapshotProtocol[] = [];
   const agesByCat = new Map<string, number[]>();
@@ -245,23 +298,27 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       comps.push(p);
     }
   }
-  if (comps.length === 0) throw new Error('radar-4.0: no live comparables in snapshot');
+  if (comps.length === 0) throw new Error('radar-5.0: no live comparables in snapshot');
 
   const fit = fitSublinearCore(comps, model, true, true);
 
-  // True LOO residual quantiles across all 92 comparables for honest empirical P25-P75 / P10-P90 bands
+  // True LOO residual quantiles standardized by evidence-widened predictive scale
   const looLogRes: number[] = [];
+  const looComps: number[] = [];
   for (let i = 0; i < comps.length; i++) {
     const tr = comps.filter((_, j) => j !== i);
     const looFit = fitSublinearCore(tr, model, true, true);
     const pred = looFit.predict(comps[i]!);
     looLogRes.push(Math.log(comps[i]!.mcap_usd! / pred));
+    looComps.push(looFit.uCompsOf(comps[i]!));
   }
+  const gamma = fitEvidenceGamma(looLogRes, looComps, model);
+  const stdRes = looLogRes.map((e, i) => e / evidenceWidthScale(looComps[i]!, gamma, model));
 
   const zeroEv = round6(evidenceFactor(0, fit.categoryLogSd, model));
   const categories: CategoryCalibration[] = [...catNames].sort().map((name) => {
     const info = fit.catMap.get(name);
-    const n = info?.comps ?? 0;
+    const n = info?.uniqueComps ?? 0;
     const s1 = info ? Math.exp(info.s1Log) : 1;
     const ev = info ? info.evFactor : zeroEv;
     return {
@@ -270,6 +327,7 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       raw_factor: info?.rawLog === null || info === undefined ? null : round6(Math.exp(info.rawLog)),
       stage1_factor: round6(s1),
       evidence_factor: round6(ev),
+      width_scale: round4(evidenceWidthScale(n, gamma, model)),
       factor: round6(s1 * ev),
       confidence: confidenceFor(n),
       median_age_days: median(agesByCat.get(name) ?? []),
@@ -285,14 +343,95 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     base_100m: Math.round(fit.base100m),
     global_median_age_days: median(allAges),
     category_log_sd: round6(fit.categoryLogSd),
+    evidence_width_gamma: round6(gamma),
     winsor_lo: round6(fit.winsorLo),
     winsor_hi: round6(fit.winsorHi),
-    loo_q10: round6(percentile(looLogRes, 0.1)),
-    loo_q25: round6(percentile(looLogRes, 0.25)),
-    loo_q75: round6(percentile(looLogRes, 0.75)),
-    loo_q90: round6(percentile(looLogRes, 0.9)),
+    loo_q10: round6(percentile(stdRes, 0.1)),
+    loo_q25: round6(percentile(stdRes, 0.25)),
+    loo_q75: round6(percentile(stdRes, 0.75)),
+    loo_q90: round6(percentile(stdRes, 0.9)),
     stop_loss_pct: stopLossPct,
     categories,
+  };
+}
+
+export interface BootstrapRowSummary {
+  boot_rank_p10: number;
+  boot_rank_p25: number;
+  boot_rank_p75: number;
+  boot_rank_p90: number;
+  boot_se_log: number;
+}
+
+export interface BootstrapSummary {
+  runs: number;
+  beta_sd: number;
+  beta_p10: number;
+  beta_p90: number;
+  median_rank_span_80: number;
+  top20_median_rank_span_80: number;
+  by_slug: Record<string, BootstrapRowSummary>;
+}
+
+/** Deterministic B=200 bootstrap refits over screened comparables to quantify rank & log-value stability. */
+export function runBootstrap(snapshot: Snapshot, screening: Screening, model: ModelConstants = MODEL): BootstrapSummary {
+  const comps = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && isComparable(p));
+  const rankable = screening.rankable;
+  const full = fitSublinearCore(comps, model, true, true);
+  const pointOrder = rankable
+    .map((p) => ({ slug: p.slug, v: Math.max(1, Math.round(full.predict(p))) }))
+    .sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .map((r) => r.slug);
+
+  const B = model.bootstrap_runs;
+  const rng = mulberry32(model.bootstrap_seed);
+  const ranksBySlug = new Map<string, number[]>(rankable.map((p) => [p.slug, []]));
+  const logsBySlug = new Map<string, number[]>(rankable.map((p) => [p.slug, []]));
+  const betas: number[] = [];
+
+  for (let b = 0; b < B; b++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let i = 0; i < comps.length; i++) sample.push(comps[Math.floor(rng() * comps.length)]!);
+    const bf = fitSublinearCore(sample, model, true, true);
+    betas.push(bf.beta);
+    const scored = rankable
+      .map((p) => ({ slug: p.slug, v: Math.max(1, Math.round(bf.predict(p))) }))
+      .sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    for (let i = 0; i < scored.length; i++) {
+      ranksBySlug.get(scored[i]!.slug)!.push(i + 1);
+      logsBySlug.get(scored[i]!.slug)!.push(Math.log(scored[i]!.v));
+    }
+  }
+
+  const N = rankable.length;
+  const clampRank = (x: number): number => Math.min(N, Math.max(1, Math.round(x)));
+  const by_slug: Record<string, BootstrapRowSummary> = {};
+  const spans80: number[] = [];
+  for (const slug of pointOrder) {
+    const rks = ranksBySlug.get(slug)!;
+    const lgs = logsBySlug.get(slug)!;
+    const p10 = clampRank(percentile(rks, 0.1));
+    const p25 = clampRank(percentile(rks, 0.25));
+    const p75 = clampRank(percentile(rks, 0.75));
+    const p90 = clampRank(percentile(rks, 0.9));
+    spans80.push(p90 - p10);
+    by_slug[slug] = {
+      boot_rank_p10: p10,
+      boot_rank_p25: p25,
+      boot_rank_p75: p75,
+      boot_rank_p90: p90,
+      boot_se_log: round4(sampleStdDev(lgs) ?? 0),
+    };
+  }
+
+  return {
+    runs: B,
+    beta_sd: round4(sampleStdDev(betas) ?? 0),
+    beta_p10: round4(percentile(betas, 0.1)),
+    beta_p90: round4(percentile(betas, 0.9)),
+    median_rank_span_80: median(spans80) ?? 0,
+    top20_median_rank_span_80: median(spans80.slice(0, 20)) ?? 0,
+    by_slug,
   };
 }
 
@@ -467,6 +606,11 @@ export interface BacktestReport {
     wf_in_p25_p75: number;
     wf_in_p10_p90: number;
   };
+  neg_control: {
+    shuffled_tvl_loo_miss: number;
+    real_loo_miss: number;
+    passed: boolean;
+  };
   odds_peers: number;
   odds_wf_test: number;
   odds_base_brier_10f: number;
@@ -517,28 +661,37 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
     term: string,
     status: ValueAblationRow['status'],
     makePred: (tr: readonly SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
-  ): { row: ValueAblationRow; looRes: number[]; wfRes: number[] } => {
+    makeUComps?: (tr: readonly SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
+  ): { row: ValueAblationRow; looRes: number[]; looN: number[]; wfRes: number[]; wfN: number[] } => {
     const looFolds: number[] = [];
     const looErrs: number[] = [];
+    const looN: number[] = [];
     for (let i = 0; i < comps.length; i++) {
-      const pr = makePred(comps.filter((_, j) => j !== i))(comps[i]!);
+      const tr = comps.filter((_, j) => j !== i);
+      const pr = makePred(tr)(comps[i]!);
       const act = comps[i]!.mcap_usd!;
       looErrs.push(Math.log(act / pr));
       looFolds.push(Math.max(act / pr, pr / act));
+      looN.push(makeUComps ? makeUComps(tr)(comps[i]!) : 0);
     }
     const wfFolds: number[] = [];
     const wfErrs: number[] = [];
+    const wfN: number[] = [];
     for (let i = wfSplit; i < dated.length; i++) {
-      const pr = makePred(dated.slice(0, i))(dated[i]!);
+      const tr = dated.slice(0, i);
+      const pr = makePred(tr)(dated[i]!);
       const act = dated[i]!.mcap_usd!;
       wfErrs.push(Math.log(act / pr));
       wfFolds.push(Math.max(act / pr, pr / act));
+      wfN.push(makeUComps ? makeUComps(tr)(dated[i]!) : 0);
     }
     const rmse = (arr: number[]) => Math.sqrt(arr.reduce((s, e) => s + e * e, 0) / arr.length);
     const w3 = (arr: number[]) => arr.filter((f) => f <= 3).length / arr.length;
     return {
       looRes: looErrs,
+      looN,
       wfRes: wfErrs,
+      wfN,
       row: {
         term,
         status,
@@ -560,8 +713,13 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
   });
   const fV7 = evalVal('v7 linear (radar-3.1)', 'reference', (tr) => linearV7PredictFactory(tr, snapshot.as_of, model));
   const fSize = evalVal('+ Size curve (TVL^β)', 'kept', (tr) => fitSublinearCore(tr, model, false, false).predict);
-  const fV8 = evalVal('+ 2-stage cat shrinkage (radar-4.0)', 'kept', (tr) => fitSublinearCore(tr, model, true, true).predict);
-  const fExtra = evalVal('+ 7d growth · age · breadth', 'tested, not kept', (tr) => {
+  const fV9 = evalVal(
+    '+ Evidence-discounted shrinkage (radar-5.0)',
+    'kept',
+    (tr) => fitSublinearCore(tr, model, true, true).predict,
+    (tr) => fitSublinearCore(tr, model, true, true).uCompsOf,
+  );
+  const fExtra = evalVal('+ 7d growth · age (routed to Token Odds)', 'tested, not kept', (tr) => {
     const core = fitSublinearCore(tr, model, true, true);
     return (p) => {
       const g = p.change_7d === null ? 0 : Math.min(120, Math.max(-60, p.change_7d));
@@ -570,16 +728,53 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
     };
   });
 
-  // Honest empirical coverage on LOO-92 and Walk-Forward-35
-  const lq10 = percentile(fV8.looRes, 0.1), lq25 = percentile(fV8.looRes, 0.25), lq75 = percentile(fV8.looRes, 0.75), lq90 = percentile(fV8.looRes, 0.9);
-  const baseTrain = dated.slice(0, wfSplit);
-  const baseLooRes: number[] = [];
-  for (let i = 0; i < baseTrain.length; i++) {
-    const pr = fitSublinearCore(baseTrain.filter((_, j) => j !== i), model, true, true).predict(baseTrain[i]!);
-    baseLooRes.push(Math.log(baseTrain[i]!.mcap_usd! / pr));
+  // Strictly nested LOO coverage on evidence-scaled residuals
+  const gammaLoo = fitEvidenceGamma(fV9.looRes, fV9.looN, model);
+  const stdLoo = fV9.looRes.map((e, i) => e / evidenceWidthScale(fV9.looN[i]!, gammaLoo, model));
+  let loo50 = 0;
+  let loo80 = 0;
+  for (let i = 0; i < stdLoo.length; i++) {
+    const others = stdLoo.filter((_, j) => j !== i);
+    const q10 = percentile(others, 0.1), q25 = percentile(others, 0.25), q75 = percentile(others, 0.75), q90 = percentile(others, 0.9);
+    if (stdLoo[i]! >= q25 && stdLoo[i]! <= q75) loo50++;
+    if (stdLoo[i]! >= q10 && stdLoo[i]! <= q90) loo80++;
   }
-  const wq10 = percentile(baseLooRes, 0.1), wq25 = percentile(baseLooRes, 0.25), wq75 = percentile(baseLooRes, 0.75), wq90 = percentile(baseLooRes, 0.9);
-  const cov = (arr: number[], lo: number, hi: number) => Math.round((arr.filter((e) => e >= lo && e <= hi).length / arr.length) * 1000) / 10;
+
+  // Strictly out-of-sample expanding-window Walk-Forward coverage (zero lookahead)
+  let wf50 = 0;
+  let wf80 = 0;
+  for (let idx = wfSplit; idx < dated.length; idx++) {
+    const tr = dated.slice(0, idx);
+    const trE: number[] = [];
+    const trN: number[] = [];
+    for (let k = 0; k < tr.length; k++) {
+      const fk = fitSublinearCore(tr.filter((_, j) => j !== k), model, true, true);
+      trE.push(Math.log(tr[k]!.mcap_usd! / fk.predict(tr[k]!)));
+      trN.push(fk.uCompsOf(tr[k]!));
+    }
+    const gk = fitEvidenceGamma(trE, trN, model);
+    const trStd = trE.map((ee, k) => ee / evidenceWidthScale(trN[k]!, gk, model));
+    const zi = fV9.wfRes[idx - wfSplit]! / evidenceWidthScale(fV9.wfN[idx - wfSplit]!, gk, model);
+    if (zi >= percentile(trStd, 0.25) && zi <= percentile(trStd, 0.75)) wf50++;
+    if (zi >= percentile(trStd, 0.1) && zi <= percentile(trStd, 0.9)) wf80++;
+  }
+
+  // Negative control: deterministic permutation of TVL across comparables must degrade LOO error
+  const ctrlRng = mulberry32(0x4354524c);
+  const perm = comps.map((p) => ({ ...p }));
+  for (let i = perm.length - 1; i > 0; i--) {
+    const j = Math.floor(ctrlRng() * (i + 1));
+    const tmp = perm[i]!.tvl_usd;
+    perm[i]!.tvl_usd = perm[j]!.tvl_usd;
+    perm[j]!.tvl_usd = tmp;
+  }
+  const ctrlFolds: number[] = [];
+  for (let i = 0; i < perm.length; i++) {
+    const pr = fitSublinearCore(perm.filter((_, j) => j !== i), model, true, true).predict(perm[i]!);
+    const act = perm[i]!.mcap_usd!;
+    ctrlFolds.push(Math.max(act / pr, pr / act));
+  }
+  const ctrlMiss = Math.round(median(ctrlFolds)! * 100) / 100;
 
   // Token odds ablation (10-fold CV + walk-forward on newest 120)
   const peers = buildOddsSamples(snapshot, model);
@@ -646,14 +841,19 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
     dated_comps: dated.length,
     wf_split: wfSplit,
     wf_test_count: dated.length - wfSplit,
-    value_ladder: [fFlat.row, fHouse.row, fV7.row, fSize.row, fV8.row, fExtra.row],
+    value_ladder: [fFlat.row, fHouse.row, fV7.row, fSize.row, fV9.row, fExtra.row],
     range_coverage: {
       loo_n: comps.length,
-      loo_in_p25_p75: cov(fV8.looRes, lq25, lq75),
-      loo_in_p10_p90: cov(fV8.looRes, lq10, lq90),
+      loo_in_p25_p75: Math.round((loo50 / stdLoo.length) * 1000) / 10,
+      loo_in_p10_p90: Math.round((loo80 / stdLoo.length) * 1000) / 10,
       wf_n: dated.length - wfSplit,
-      wf_in_p25_p75: cov(fV8.wfRes, wq25, wq75),
-      wf_in_p10_p90: cov(fV8.wfRes, wq10, wq90),
+      wf_in_p25_p75: Math.round((wf50 / fV9.wfRes.length) * 1000) / 10,
+      wf_in_p10_p90: Math.round((wf80 / fV9.wfRes.length) * 1000) / 10,
+    },
+    neg_control: {
+      shuffled_tvl_loo_miss: ctrlMiss,
+      real_loo_miss: fV9.row.loo_med_miss,
+      passed: ctrlMiss > fV9.row.loo_med_miss,
     },
     odds_peers: peers.length,
     odds_wf_test: wfTe.length,
@@ -670,6 +870,7 @@ export interface Decomposition {
   cat_stage1: number;
   category_raw_factor: number | null;
   category_evidence_factor: number;
+  evidence_width_scale: number;
   category_factor: number;
   category_comps: number;
   category_confidence: CategoryConfidence;
@@ -685,6 +886,11 @@ export interface Decomposition {
   implied_low_usd: number;
   implied_high_usd: number;
   stop_loss_tvl_usd: number;
+  boot_rank_p10: number | null;
+  boot_rank_p25: number | null;
+  boot_rank_p75: number | null;
+  boot_rank_p90: number | null;
+  boot_se_log: number | null;
 }
 
 export function impliedValue(
@@ -693,11 +899,13 @@ export function impliedValue(
   calibration: Calibration,
   oddsModel: TokenOddsModel,
   model: ModelConstants = MODEL,
+  boot?: BootstrapRowSummary,
 ): { implied: number; parts: Decomposition } {
   const cal = calibration.categories.find((c) => c.category === (p.category ?? 'Uncategorised'));
   const evFactor = cal?.evidence_factor ?? round6(evidenceFactor(0, calibration.category_log_sd, model));
   const stage1 = cal?.stage1_factor ?? 1;
   const catFactor = cal?.factor ?? evFactor;
+  const widthScale = cal?.width_scale ?? round4(evidenceWidthScale(0, calibration.evidence_width_gamma, model));
 
   const sizeCurve = calibration.base_100m * (p.tvl_usd / 1e8) ** calibration.beta;
   const implied = Math.max(1, Math.round(sizeCurve * stage1 * evFactor));
@@ -707,7 +915,7 @@ export function impliedValue(
   const ageUsed = trueAge ?? cal?.median_age_days ?? calibration.global_median_age_days ?? 365;
   const { odds, cat_rate } = predictTokenOdds(p, ageUsed, oddsModel, model);
 
-  const atQ = (q: number): number => Math.max(1, Math.round(implied * Math.exp(q)));
+  const atQ = (q: number): number => Math.max(1, Math.round(implied * Math.exp(q * widthScale)));
   const p10 = atQ(calibration.loo_q10);
   const p25 = atQ(calibration.loo_q25);
   const p75 = atQ(calibration.loo_q75);
@@ -721,6 +929,7 @@ export function impliedValue(
       cat_stage1: stage1,
       category_raw_factor: cal?.raw_factor ?? null,
       category_evidence_factor: evFactor,
+      evidence_width_scale: widthScale,
       category_factor: catFactor,
       category_comps: cal?.comps ?? 0,
       category_confidence: cal?.confidence ?? 'no-comps',
@@ -736,6 +945,11 @@ export function impliedValue(
       implied_low_usd: p25,
       implied_high_usd: p75,
       stop_loss_tvl_usd: stopLossTvl,
+      boot_rank_p10: boot?.boot_rank_p10 ?? null,
+      boot_rank_p25: boot?.boot_rank_p25 ?? null,
+      boot_rank_p75: boot?.boot_rank_p75 ?? null,
+      boot_rank_p90: boot?.boot_rank_p90 ?? null,
+      boot_se_log: boot?.boot_se_log ?? null,
     },
   };
 }
@@ -765,9 +979,10 @@ export function buildBoard(
   calibration: Calibration,
   oddsModel: TokenOddsModel,
   model: ModelConstants = MODEL,
+  bootstrap?: BootstrapSummary,
 ): BoardRow[] {
   const scored = screening.rankable.map((p) => {
-    const { implied, parts } = impliedValue(p, snapshot, calibration, oddsModel, model);
+    const { implied, parts } = impliedValue(p, snapshot, calibration, oddsModel, model, bootstrap?.by_slug[p.slug]);
     return { p, implied, parts };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));

@@ -1,7 +1,7 @@
-// Token radar (radar-4.0): sublinear size power-law (TVL^beta) + two-stage
-// empirical-Bayes category residual shrinkage + peer-record token launch odds
-// + live farm net economics, every parameter fitted and dual-tested (LOO +
-// walk-forward) from the sealed snapshot itself.
+// Token radar (radar-5.0): sublinear size power-law (TVL^beta) + two-stage
+// empirical-Bayes category residual shrinkage + centered evidence discounting
+// + evidence-widened intervals + 200-refit bootstrap rank ranges + peer-record
+// token launch odds + live farm net economics, fitted & dual-tested from snapshot.
 
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FIRST_VERSIONED, isComparable, parseSnapshot, screen, VERSIONED, WRAPPER_WORD, type SnapshotProtocol } from './lib/screening.ts';
 import {
-  boardIssue, buildBoard, calibrate, fitTokenOdds, impliedValue, MODEL, MODEL_VERSION, runBacktest,
+  boardIssue, buildBoard, calibrate, evidenceWidthScale, fitTokenOdds, impliedValue, MODEL, MODEL_VERSION, runBacktest, runBootstrap,
   type ModelConstants,
 } from './lib/model.ts';
 import { ECON_DEFAULTS, farmEconomics, farmMeta, farmSteps } from './lib/farm.ts';
@@ -52,6 +52,7 @@ const activeModel: ModelConstants = {
   shrink_k: numArg('shrink-k', MODEL.shrink_k, 0, true),
   evidence_k: numArg('evidence-k', MODEL.evidence_k, 0, false),
   evidence_lambda: numArg('evidence-lambda', MODEL.evidence_lambda, 0, true),
+  evidence_ref_n: numArg('evidence-ref-n', MODEL.evidence_ref_n, 0, true),
 };
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
@@ -59,7 +60,8 @@ const screening = screen(snapshot);
 const calibration = calibrate(snapshot, activeModel);
 const oddsModel = fitTokenOdds(snapshot, activeModel);
 const backtest = runBacktest(snapshot, activeModel);
-const board = buildBoard(snapshot, screening, calibration, oddsModel, activeModel);
+const bootstrap = runBootstrap(snapshot, screening, activeModel);
+const board = buildBoard(snapshot, screening, calibration, oddsModel, activeModel, bootstrap);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
@@ -182,6 +184,31 @@ const liveReference = screening.live
     change_7d: p.change_7d,
   }));
 
+const scatterComps = snapshot.protocols
+  .filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && isComparable(p))
+  .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+  .map((p) => ({ n: p.name, c: p.category ?? 'Uncategorised', t: p.tvl_usd, m: p.mcap_usd! }));
+
+const excludedTop = screening.excluded
+  .slice()
+  .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+  .slice(0, 5)
+  .map((e) => ({ name: e.name, tvl_usd: e.tvl_usd, category: e.category, reasons: e.reasons }));
+
+const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+const evidenceSchedule = [0, 1, 2, 3, 5, 9, 14].map((n) => {
+  const gap = Math.max(
+    0,
+    activeModel.evidence_k / (n + activeModel.evidence_k) -
+      (activeModel.evidence_ref_n > 0 ? activeModel.evidence_k / (activeModel.evidence_ref_n + activeModel.evidence_k) : 0),
+  );
+  return {
+    n,
+    ev_factor: round4(activeModel.evidence_lambda <= 0 ? 1 : Math.exp(-activeModel.evidence_lambda * calibration.category_log_sd * gap)),
+    width_scale: round4(evidenceWidthScale(n, calibration.evidence_width_gamma, activeModel)),
+  };
+});
+
 const boardJsonText = `${JSON.stringify({ rows: board })}\n`;
 const boardSeal = createHash('sha256').update(boardJsonText).digest('hex').slice(0, 8);
 const measuredCats = calibration.categories.filter((c) => c.comps >= 5);
@@ -231,12 +258,23 @@ const radar = {
   },
   funnel: screening.funnel,
   calibration,
+  bootstrap: {
+    runs: bootstrap.runs,
+    beta_sd: bootstrap.beta_sd,
+    beta_p10: bootstrap.beta_p10,
+    beta_p90: bootstrap.beta_p90,
+    median_rank_span_80: bootstrap.median_rank_span_80,
+    top20_median_rank_span_80: bootstrap.top20_median_rank_span_80,
+  },
+  evidence_schedule: evidenceSchedule,
   odds: oddsModel,
   backtest,
   sensitivity: sensitivity(),
   universe: universe(),
   audit: exclusionAudit(),
   comps: compsByCategory(),
+  scatter_comps: scatterComps,
+  excluded_top: excludedTop,
   rows: rowsData,
   excluded: screening.excluded,
   live: liveReference,
@@ -282,6 +320,7 @@ if (reports !== '') {
   mkdirSync(reports, { recursive: true });
   writeFileSync(join(reports, 'funnel.json'), `${JSON.stringify(screening.funnel, null, 2)}\n`);
   writeFileSync(join(reports, 'calibration.json'), `${JSON.stringify(calibration, null, 2)}\n`);
+  writeFileSync(join(reports, 'bootstrap.json'), `${JSON.stringify(bootstrap, null, 2)}\n`);
   writeFileSync(join(reports, 'odds.json'), `${JSON.stringify(oddsModel, null, 2)}\n`);
   writeFileSync(join(reports, 'backtest.json'), `${JSON.stringify(backtest, null, 2)}\n`);
   writeFileSync(join(reports, 'excluded.json'), `${JSON.stringify(screening.excluded, null, 2)}\n`);
@@ -294,8 +333,12 @@ const farmCounts = {
   SKIP: rowsData.filter((r) => r.econ_default.verdict === 'SKIP').length,
 };
 
+const rc = backtest.range_coverage;
 process.stdout.write(
   `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${board.length} ranked (${screening.funnel.watchlist_covered}/${screening.funnel.watchlist_size} wl), ` +
-    `beta=${calibration.beta} LOO=x${backtest.value_ladder[4]!.loo_med_miss} WF=x${backtest.value_ladder[4]!.wf_med_miss} Brier=${backtest.odds_ladder[4]!.cv10_brier}/${backtest.odds_ladder[4]!.wf_brier}, ` +
-    `farm=${farmCounts.FARM}F/${farmCounts.THIN}T/${farmCounts.SKIP}S, seal=${boardSeal}\n`,
+    `beta=${calibration.beta} LOO=x${backtest.value_ladder[4]!.loo_med_miss} WF=x${backtest.value_ladder[4]!.wf_med_miss} ` +
+    `RH=${rc.loo_in_p25_p75}/${rc.loo_in_p10_p90}%(WF:${rc.wf_in_p25_p75}/${rc.wf_in_p10_p90}%) ` +
+    `Brier=${backtest.odds_ladder[4]!.cv10_brier}/${backtest.odds_ladder[4]!.wf_brier} boot=${bootstrap.runs} ` +
+    `ctrl=x${backtest.neg_control.shuffled_tvl_loo_miss}(${backtest.neg_control.passed ? 'ok' : 'fail'}) ` +
+    `farm=${farmCounts.FARM}F/${farmCounts.THIN}T/${farmCounts.SKIP}S seal=${boardSeal}\n`,
 );
