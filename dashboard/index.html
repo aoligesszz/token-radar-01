@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Launch Radar — pre-token protocols ranked by implied value &amp; farm EV</title>
+<title>Launch Radar — pre-token protocols ranked by Joint Ridge TVL^β, peer odds AUC &amp; costed farm EV</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -12,7 +12,7 @@
     <span class="sweep" aria-hidden="true"></span>
     <div>
       <h1>LAUNCH&nbsp;RADAR</h1>
-      <p class="sub">Pre-token protocols ranked by implied launch value · model <span id="modelver"></span> · sublinear TVL^β + evidence discounting + 200-refit bootstrap rank ranges + peer odds + farm EV</p>
+      <p class="sub">Pre-token protocols ranked by implied launch value · <span id="modelver"></span> · Joint Ridge TVL^β (tested vs Huber, 2-test gated) · peer odds AUC · 200-refit bootstrap rank ranges · costed farm EV</p>
     </div>
   </div>
   <div class="topmeta" id="topmeta"></div>
@@ -28,7 +28,7 @@
 </header>
 <main id="view" aria-busy="true"></main>
 <footer class="foot">
-  <p>Implied value is what a launch would be worth if it happened; token odds reflect peers' historical record, not a prediction. Every parameter, LOO/walk-forward test and farm calculation reads one sealed snapshot with zero network calls.</p>
+  <p>Implied value is what a launch would be worth if it happened; token odds reflect peers' historical record, not a prediction. Every parameter, dual held-out test, and costed farm calculation reads one sealed snapshot with zero network calls.</p>
 </footer>
 <div id="pal-root"></div>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>

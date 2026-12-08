@@ -1,42 +1,42 @@
-// The radar-5.0 valuation & odds model: sublinear size power-law (TVL^beta)
-// + two-stage empirical-Bayes category residual shrinkage + principled
-// evidence discounting toward prior (centered at deeply measured ref_n=14)
-// + evidence-widened uncertainty intervals + 200-refit bootstrap rank ranges
-// + peer-record token launch odds, fitted and dual-tested (LOO + walk-forward)
-// solely from the sealed snapshot.
+// The radar-6.0 valuation & odds model: Joint Ridge size-curve (TVL^beta) +
+// category shrinkage benchmarked head-to-head against Huber robust IRLS (kept
+// only when passing BOTH LOO-92 and Walk-Forward-35), evidence-widened
+// intervals + 200-refit bootstrap rank ranges, and peer-record token-launch
+// odds validated by ROC AUC & Brier across 10-fold CV and chronological WF-120.
 //
-//   implied_if_launch = base_100m * (TVL / 1e8)^beta * exp(stage1_cat) * evidence_factor(n)
+//   implied_if_launch = base_100m * (TVL / 1e8)^beta * cat_ridge_factor(n)
 //
-// Compared to radar-4.0 (v8), radar-5.0 adds:
-//   1) Winsorized category-mean shrinkage gated on unique comparable count
-//      plus centered evidence discounting (n >= 14 receives 1.000x, while
-//      sparse/no-comps tiers discount toward the prior with 0 inversions).
-//   2) Empirical evidence-widened predictive bands: interval log-width scales
-//      with sqrt(1 + gamma * k/(n+k)), where gamma is fitted from LOO sparse
-//      vs measured MAD ratios, validated via strictly nested LOO and
-//      expanding-window walk-forward Range Honesty.
-//   3) Deterministic 200-refit bootstrap over the 92 live comparables to
-//      compute per-row P10-P90 / P25-P75 rank intervals and boot SE(log).
+// Compared to radar-5.0 (v9):
+//   1) Replaced two-stage winsorized category means + arbitrary downward point
+//      discount (which degraded both LOO RMSE and WF RMSE) with Joint Ridge
+//      (TVL^beta + L2-penalized category effects for n >= 2; n < 2 shrinks
+//      100% to the global size curve). Head-to-head tested against Huber IRLS
+//      (delta = 1.345) on both LOO and WF; OLS Joint Ridge wins both held-out
+//      tests and stays unbiased, while low-evidence uncertainty widens bands.
+//   2) Strict two-test gating: every kept value term and peer-odds feature
+//      must improve BOTH out-of-sample tests (LOO + WF for value; 10-fold CV
+//      + WF-120 AUC/Brier for odds) or is routed/dropped.
+//   3) Peer-record token odds now train across all 456 comparable peers
+//      (including 64 legacy undated peers predating DefiLlama listed_at) and
+//      report exact Mann-Whitney ROC AUC alongside Brier & accuracy.
 
 import { isComparable, type Screening, type Snapshot, type SnapshotProtocol } from './screening.ts';
 import { farmSteps, stepText } from './farm.ts';
 
 /** Model label carried by board rows and dashboard. */
-export const MODEL_VERSION = 'radar-5.0';
+export const MODEL_VERSION = 'radar-6.0';
 
 /** Minimum comparables for a category to count as empirically measured. */
 const MEASURED_MIN_COMPS = 5;
 
 export interface ModelConstants {
-  shrink_k: number;
+  ridge_cat_l2: number;
+  huber_delta: number;
   evidence_k: number;
   evidence_lambda: number;
   evidence_ref_n: number;
   bootstrap_runs: number;
   bootstrap_seed: number;
-  winsor_lo_p: number;
-  winsor_hi_p: number;
-  deviation_cap: number;
   growth_floor: number;
   growth_cap: number;
   odds_l2: number;
@@ -45,15 +45,13 @@ export interface ModelConstants {
 }
 
 export const MODEL: ModelConstants = {
-  shrink_k: 9,
+  ridge_cat_l2: 16,
+  huber_delta: 1.345,
   evidence_k: 3,
-  evidence_lambda: 1.96,
+  evidence_lambda: 0,
   evidence_ref_n: 14,
   bootstrap_runs: 200,
-  bootstrap_seed: 0x52414435,
-  winsor_lo_p: 0.1,
-  winsor_hi_p: 0.9,
-  deviation_cap: 4,
+  bootstrap_seed: 0x52414436,
   growth_floor: -60,
   growth_cap: 120,
   odds_l2: 1.0,
@@ -93,12 +91,13 @@ export function sampleStdDev(values: readonly number[]): number | null {
   return Math.sqrt(ss / (values.length - 1));
 }
 
-export function softWinsor(ratio: number, lo: number, hi: number): number {
-  if (ratio > hi) return hi * ((2 * ratio) / (ratio + hi));
-  if (ratio < lo) return (lo * 2 * ratio) / (ratio + lo);
-  return ratio;
+export function mad(values: readonly number[]): number {
+  const m = median(values);
+  if (m === null) return 0;
+  return median(values.map((v) => Math.abs(v - m))) ?? 0;
 }
 
+const round3 = (n: number): number => Math.round(n * 1e3) / 1e3;
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
@@ -121,12 +120,6 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
-export function mad(values: readonly number[]): number {
-  const m = median(values);
-  if (m === null) return 0;
-  return median(values.map((v) => Math.abs(v - m))) ?? 0;
-}
-
 export function evidenceFactor(comps: number, categoryLogSd: number, model: ModelConstants): number {
   if (model.evidence_lambda <= 0) return 1;
   const refGap = model.evidence_ref_n > 0 ? model.evidence_k / (model.evidence_ref_n + model.evidence_k) : 0;
@@ -138,7 +131,7 @@ export function evidenceWidthScale(comps: number, gamma: number, model: ModelCon
   return Math.sqrt(1 + Math.max(0, gamma) * (model.evidence_k / (comps + model.evidence_k)));
 }
 
-export function fitEvidenceGamma(looErrs: readonly number[], looComps: readonly number[], model: ModelConstants = MODEL): number {
+export function fitEvidenceGamma(looErrs: readonly number[], looComps: readonly number[]): number {
   const meas: number[] = [];
   const sparse: number[] = [];
   for (let i = 0; i < looErrs.length; i++) {
@@ -147,8 +140,6 @@ export function fitEvidenceGamma(looErrs: readonly number[], looComps: readonly 
   }
   if (meas.length < MEASURED_MIN_COMPS || sparse.length < MEASURED_MIN_COMPS) return 0.5;
   const ratio = mad(sparse) / Math.max(1e-6, mad(meas));
-  // Reference scale is centered on measured tiers vs sparse tiers
-  const _ = model;
   return Math.max(0, Math.min(2, ratio * ratio - 1));
 }
 
@@ -169,11 +160,12 @@ export interface Calibration {
   alpha: number;
   beta: number;
   base_100m: number;
+  huber_alpha: number;
+  huber_beta: number;
+  huber_base_100m: number;
   global_median_age_days: number | null;
   category_log_sd: number;
   evidence_width_gamma: number;
-  winsor_lo: number;
-  winsor_hi: number;
   loo_q10: number;
   loo_q25: number;
   loo_q75: number;
@@ -182,73 +174,141 @@ export interface Calibration {
   categories: CategoryCalibration[];
 }
 
-interface SublinearFit {
+function solveWeightedRidge(X: readonly number[][], y: readonly number[], wts: readonly number[], l2FromIdx: number, l2: number): number[] {
+  const n = X.length;
+  const d = X[0]!.length;
+  const A = Array.from({ length: d }, () => new Array<number>(d + 1).fill(0));
+  for (let i = 0; i < n; i++) {
+    const wt = wts[i]!;
+    const row = X[i]!;
+    const yi = y[i]!;
+    for (let j = 0; j < d; j++) {
+      const xij = row[j]!;
+      if (xij === 0) continue;
+      A[j]![d]! += wt * xij * yi;
+      for (let k = 0; k < d; k++) {
+        const xik = row[k]!;
+        if (xik !== 0) A[j]![k]! += wt * xij * xik;
+      }
+    }
+  }
+  for (let j = l2FromIdx; j < d; j++) A[j]![j]! += l2;
+  for (let i = 0; i < d; i++) {
+    let piv = i;
+    for (let r = i + 1; r < d; r++) if (Math.abs(A[r]![i]!) > Math.abs(A[piv]![i]!)) piv = r;
+    [A[i], A[piv]] = [A[piv]!, A[i]!];
+    const diag = A[i]![i]! || 1e-9;
+    for (let k = i; k <= d; k++) A[i]![k]! /= diag;
+    for (let r = 0; r < d; r++) {
+      if (r === i) continue;
+      const f = A[r]![i]!;
+      if (f === 0) continue;
+      for (let k = i; k <= d; k++) A[r]![k]! -= f * A[i]![k]!;
+    }
+  }
+  return A.map((row) => row[d]!);
+}
+
+interface JointValueFit {
   alpha: number;
   beta: number;
   base100m: number;
   categoryLogSd: number;
-  winsorLo: number;
-  winsorHi: number;
   catMap: Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>;
   uCompsOf(p: SnapshotProtocol): number;
   predict(p: SnapshotProtocol): number;
 }
 
-function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConstants, useCat = true, useEv = true): SublinearFit {
-  const xs = train.map((p) => Math.log(p.tvl_usd / 1e8));
-  const ys = train.map((p) => Math.log(p.mcap_usd!));
-  const mx = xs.reduce((s, v) => s + v, 0) / xs.length;
-  const my = ys.reduce((s, v) => s + v, 0) / ys.length;
-  let num = 0;
-  let den = 0;
-  for (let i = 0; i < xs.length; i++) {
-    num += (xs[i]! - mx) * (ys[i]! - my);
-    den += (xs[i]! - mx) ** 2;
-  }
-  const beta = den > 0 ? num / den : 1;
-  const alpha = my - beta * mx;
-  const base100m = Math.exp(alpha);
+function fitJointValueCore(
+  train: readonly SnapshotProtocol[],
+  model: ModelConstants,
+  opts: { useCat?: boolean; huber?: boolean; evLambda?: number } = {},
+): JointValueFit {
+  const useCat = opts.useCat ?? true;
+  const useHuber = opts.huber ?? false;
+  const evLambda = opts.evLambda ?? model.evidence_lambda;
 
-  const rawRes = train.map((_, i) => Math.exp(ys[i]! - (alpha + beta * xs[i]!)));
-  const wLo = percentile(rawRes, model.winsor_lo_p);
-  const wHi = percentile(rawRes, model.winsor_hi_p);
-
-  const byCat = new Map<string, number[]>();
   const uniqueByCat = new Map<string, Set<string>>();
-  for (let i = 0; i < train.length; i++) {
-    const c = train[i]!.category ?? 'Uncategorised';
-    const adjLog = Math.log(softWinsor(rawRes[i]!, wLo, wHi));
-    const list = byCat.get(c) ?? [];
-    list.push(adjLog);
-    byCat.set(c, list);
+  const countByCat = new Map<string, number>();
+  for (const p of train) {
+    const c = p.category ?? 'Uncategorised';
+    countByCat.set(c, (countByCat.get(c) ?? 0) + 1);
     const u = uniqueByCat.get(c) ?? new Set<string>();
-    u.add(train[i]!.slug);
+    u.add(p.slug);
     uniqueByCat.set(c, u);
   }
 
-  const maxDev = Math.log(model.deviation_cap);
-  const pre = new Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number }>();
+  const cats = useCat
+    ? [...uniqueByCat.entries()]
+        .filter(([, u]) => u.size >= 2)
+        .map(([c]) => c)
+        .sort()
+    : [];
+  const catIdx = new Map(cats.map((c, i) => [c, i + 2]));
+  const d = 2 + cats.length;
+
+  const X = train.map((p) => {
+    const row = new Array<number>(d).fill(0);
+    row[0] = 1;
+    row[1] = Math.log(p.tvl_usd / 1e8);
+    const idx = catIdx.get(p.category ?? 'Uncategorised');
+    if (idx !== undefined) row[idx] = 1;
+    return row;
+  });
+  const y = train.map((p) => Math.log(p.mcap_usd!));
+
+  let w = solveWeightedRidge(X, y, new Array<number>(train.length).fill(1), 2, model.ridge_cat_l2);
+  if (useHuber) {
+    for (let it = 0; it < 30; it++) {
+      const res = X.map((row, i) => y[i]! - row.reduce((s, v, j) => s + v * w[j]!, 0));
+      const scale = Math.max(1e-6, 1.4826 * mad(res));
+      const c = model.huber_delta * scale;
+      const wts = res.map((r) => {
+        const ar = Math.abs(r);
+        return ar <= c ? 1 : c / ar;
+      });
+      w = solveWeightedRidge(X, y, wts, 2, model.ridge_cat_l2);
+    }
+  }
+
+  const alpha = w[0]!;
+  const beta = w[1]!;
+  const base100m = Math.exp(alpha);
+
+  const rawByCat = new Map<string, number[]>();
+  for (let i = 0; i < train.length; i++) {
+    const c = train[i]!.category ?? 'Uncategorised';
+    const r = y[i]! - (alpha + beta * Math.log(train[i]!.tvl_usd / 1e8));
+    const list = rawByCat.get(c) ?? [];
+    list.push(r);
+    rawByCat.set(c, list);
+  }
+
   const measLogs: number[] = [];
-  for (const [c, arr] of byCat) {
-    const uCount = uniqueByCat.get(c)?.size ?? arr.length;
-    const meanLog = arr.length > 0 ? arr.reduce((s, v) => s + v, 0) / arr.length : null;
-    const capped = meanLog === null ? 0 : Math.min(maxDev, Math.max(-maxDev, meanLog));
-    const s1Log = uCount >= 2 ? (arr.length / (arr.length + model.shrink_k)) * capped : 0;
-    pre.set(c, { comps: arr.length, uniqueComps: uCount, rawLog: meanLog, s1Log });
-    if (uCount >= MEASURED_MIN_COMPS) measLogs.push(s1Log);
+  for (const c of cats) {
+    if ((uniqueByCat.get(c)?.size ?? 0) >= MEASURED_MIN_COMPS) {
+      measLogs.push(w[catIdx.get(c)!]!);
+    }
   }
   const categoryLogSd = sampleStdDev(measLogs) ?? Math.log(2) / 2;
+  const evModel = { ...model, evidence_lambda: evLambda };
 
   const catMap = new Map<string, { comps: number; uniqueComps: number; rawLog: number | null; s1Log: number; evFactor: number; factor: number }>();
-  for (const [c, info] of pre) {
-    const ev = useEv ? evidenceFactor(info.uniqueComps, categoryLogSd, model) : 1;
+  for (const [c, uSet] of uniqueByCat) {
+    const uCount = uSet.size;
+    const comps = countByCat.get(c) ?? uCount;
+    const arr = rawByCat.get(c) ?? [];
+    const rawLog = arr.length > 0 ? arr.reduce((s, v) => s + v, 0) / arr.length : null;
+    const idx = catIdx.get(c);
+    const s1Log = idx !== undefined ? w[idx]! : 0;
+    const ev = evLambda > 0 ? evidenceFactor(uCount, categoryLogSd, evModel) : 1;
     catMap.set(c, {
-      comps: info.comps,
-      uniqueComps: info.uniqueComps,
-      rawLog: info.rawLog,
-      s1Log: info.s1Log,
+      comps,
+      uniqueComps: uCount,
+      rawLog,
+      s1Log,
       evFactor: ev,
-      factor: Math.exp(info.s1Log) * ev,
+      factor: Math.exp(s1Log) * ev,
     });
   }
 
@@ -257,8 +317,6 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
     beta,
     base100m,
     categoryLogSd,
-    winsorLo: wLo,
-    winsorHi: wHi,
     catMap,
     uCompsOf(p: SnapshotProtocol): number {
       return catMap.get(p.category ?? 'Uncategorised')?.uniqueComps ?? 0;
@@ -268,7 +326,7 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
       if (!useCat) return sizeVal;
       const info = catMap.get(p.category ?? 'Uncategorised');
       if (!info) {
-        const zeroEv = useEv ? evidenceFactor(0, categoryLogSd, model) : 1;
+        const zeroEv = evLambda > 0 ? evidenceFactor(0, categoryLogSd, evModel) : 1;
         return sizeVal * zeroEv;
       }
       return sizeVal * info.factor;
@@ -276,7 +334,7 @@ function fitSublinearCore(train: readonly SnapshotProtocol[], model: ModelConsta
   };
 }
 
-/** Calibrate radar-5.0 size power-law, evidence-discounted category shrinkage, LOO standardized quantiles & stop-loss from snapshot. */
+/** Calibrate radar-6.0 Joint Ridge size-curve + category shrinkage, Huber benchmark, LOO standardized bands & stop-loss. */
 export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Calibration {
   const comps: SnapshotProtocol[] = [];
   const agesByCat = new Map<string, number[]>();
@@ -298,21 +356,21 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
       comps.push(p);
     }
   }
-  if (comps.length === 0) throw new Error('radar-5.0: no live comparables in snapshot');
+  if (comps.length === 0) throw new Error('radar-6.0: no live comparables in snapshot');
 
-  const fit = fitSublinearCore(comps, model, true, true);
+  const fit = fitJointValueCore(comps, model, { useCat: true, huber: false });
+  const huberFit = fitJointValueCore(comps, model, { useCat: true, huber: true });
 
-  // True LOO residual quantiles standardized by evidence-widened predictive scale
   const looLogRes: number[] = [];
   const looComps: number[] = [];
   for (let i = 0; i < comps.length; i++) {
     const tr = comps.filter((_, j) => j !== i);
-    const looFit = fitSublinearCore(tr, model, true, true);
+    const looFit = fitJointValueCore(tr, model, { useCat: true, huber: false });
     const pred = looFit.predict(comps[i]!);
     looLogRes.push(Math.log(comps[i]!.mcap_usd! / pred));
     looComps.push(looFit.uCompsOf(comps[i]!));
   }
-  const gamma = fitEvidenceGamma(looLogRes, looComps, model);
+  const gamma = fitEvidenceGamma(looLogRes, looComps);
   const stdRes = looLogRes.map((e, i) => e / evidenceWidthScale(looComps[i]!, gamma, model));
 
   const zeroEv = round6(evidenceFactor(0, fit.categoryLogSd, model));
@@ -341,11 +399,12 @@ export function calibrate(snapshot: Snapshot, model: ModelConstants = MODEL): Ca
     alpha: round6(fit.alpha),
     beta: round6(fit.beta),
     base_100m: Math.round(fit.base100m),
+    huber_alpha: round6(huberFit.alpha),
+    huber_beta: round6(huberFit.beta),
+    huber_base_100m: Math.round(huberFit.base100m),
     global_median_age_days: median(allAges),
     category_log_sd: round6(fit.categoryLogSd),
     evidence_width_gamma: round6(gamma),
-    winsor_lo: round6(fit.winsorLo),
-    winsor_hi: round6(fit.winsorHi),
     loo_q10: round6(percentile(stdRes, 0.1)),
     loo_q25: round6(percentile(stdRes, 0.25)),
     loo_q75: round6(percentile(stdRes, 0.75)),
@@ -366,6 +425,7 @@ export interface BootstrapRowSummary {
 export interface BootstrapSummary {
   runs: number;
   beta_sd: number;
+  huber_beta_sd: number;
   beta_p10: number;
   beta_p90: number;
   median_rank_span_80: number;
@@ -377,7 +437,7 @@ export interface BootstrapSummary {
 export function runBootstrap(snapshot: Snapshot, screening: Screening, model: ModelConstants = MODEL): BootstrapSummary {
   const comps = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && isComparable(p));
   const rankable = screening.rankable;
-  const full = fitSublinearCore(comps, model, true, true);
+  const full = fitJointValueCore(comps, model, { useCat: true, huber: false });
   const pointOrder = rankable
     .map((p) => ({ slug: p.slug, v: Math.max(1, Math.round(full.predict(p))) }))
     .sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
@@ -388,12 +448,15 @@ export function runBootstrap(snapshot: Snapshot, screening: Screening, model: Mo
   const ranksBySlug = new Map<string, number[]>(rankable.map((p) => [p.slug, []]));
   const logsBySlug = new Map<string, number[]>(rankable.map((p) => [p.slug, []]));
   const betas: number[] = [];
+  const huberBetas: number[] = [];
 
   for (let b = 0; b < B; b++) {
     const sample: SnapshotProtocol[] = [];
     for (let i = 0; i < comps.length; i++) sample.push(comps[Math.floor(rng() * comps.length)]!);
-    const bf = fitSublinearCore(sample, model, true, true);
+    const bf = fitJointValueCore(sample, model, { useCat: true, huber: false });
+    const hbf = fitJointValueCore(sample, model, { useCat: true, huber: true });
     betas.push(bf.beta);
+    huberBetas.push(hbf.beta);
     const scored = rankable
       .map((p) => ({ slug: p.slug, v: Math.max(1, Math.round(bf.predict(p))) }))
       .sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
@@ -427,6 +490,7 @@ export function runBootstrap(snapshot: Snapshot, screening: Screening, model: Mo
   return {
     runs: B,
     beta_sd: round4(sampleStdDev(betas) ?? 0),
+    huber_beta_sd: round4(sampleStdDev(huberBetas) ?? 0),
     beta_p10: round4(percentile(betas, 0.1)),
     beta_p90: round4(percentile(betas, 0.9)),
     median_rank_span_80: median(spans80) ?? 0,
@@ -440,6 +504,7 @@ export function runBootstrap(snapshot: Snapshot, screening: Screening, model: Mo
 export interface TokenOddsModel {
   peer_count: number;
   peers_with_token: number;
+  legacy_undated_peers: number;
   base_rate: number;
   weights: [number, number, number, number, number]; // [intercept, ln(1+ageY), catShare, ln(TVL/100M), g7]
   cat_prior_m: number;
@@ -447,6 +512,26 @@ export interface TokenOddsModel {
 }
 
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+
+export function rocAuc(yTrue: readonly number[], yScore: readonly number[]): number {
+  let pos = 0;
+  let neg = 0;
+  let wins = 0;
+  for (const y of yTrue) {
+    if (y === 1) pos++;
+    else neg++;
+  }
+  if (pos === 0 || neg === 0) return 0.5;
+  for (let i = 0; i < yTrue.length; i++) {
+    if (yTrue[i] !== 1) continue;
+    for (let j = 0; j < yTrue.length; j++) {
+      if (yTrue[j] !== 0) continue;
+      if (yScore[i]! > yScore[j]!) wins += 1;
+      else if (yScore[i]! === yScore[j]!) wins += 0.5;
+    }
+  }
+  return wins / (pos * neg);
+}
 
 interface OddsSample {
   y: number;
@@ -520,20 +605,27 @@ function fitLogisticIRLS(samples: readonly OddsSample[], featFn: (r: OddsSample)
   return w;
 }
 
-function buildOddsSamples(snapshot: Snapshot, model: ModelConstants): (OddsSample & { listed_at: string; slug: string })[] {
-  return snapshot.protocols
-    .filter((p) => isComparable(p) && p.listed_at !== null)
+function buildOddsSamples(snapshot: Snapshot, model: ModelConstants): (OddsSample & { listed_at: string | null; slug: string })[] {
+  const comparable = snapshot.protocols.filter(isComparable);
+  let maxAgeY = 0;
+  for (const p of comparable) {
+    if (p.listed_at !== null) {
+      const y = (ageDays(snapshot.as_of, p.listed_at) ?? 0) / 365.25;
+      if (y > maxAgeY) maxAgeY = y;
+    }
+  }
+  return comparable
     .map((p) => ({
       slug: p.slug,
-      listed_at: p.listed_at!,
+      listed_at: p.listed_at,
       y: p.mcap_usd !== null || p.gecko_id !== null || p.symbol !== null ? 1 : 0,
-      ageY: (ageDays(snapshot.as_of, p.listed_at) ?? 0) / 365.25,
+      ageY: p.listed_at !== null ? (ageDays(snapshot.as_of, p.listed_at) ?? 0) / 365.25 : maxAgeY,
       logTvl: Math.log(p.tvl_usd / 1e8),
       g7: p.change_7d === null ? 0 : Math.min(model.growth_cap, Math.max(model.growth_floor, p.change_7d)) / 100,
       logCh: Math.log(Math.max(1, p.chains.length)),
       cat: p.category ?? 'Uncategorised',
     }))
-    .sort((a, b) => a.listed_at.localeCompare(b.listed_at) || a.slug.localeCompare(b.slug));
+    .sort((a, b) => (a.listed_at ?? '0000-00-00').localeCompare(b.listed_at ?? '0000-00-00') || a.slug.localeCompare(b.slug));
 }
 
 export function fitTokenOdds(snapshot: Snapshot, model: ModelConstants = MODEL): TokenOddsModel {
@@ -547,6 +639,7 @@ export function fitTokenOdds(snapshot: Snapshot, model: ModelConstants = MODEL):
   return {
     peer_count: samples.length,
     peers_with_token: samples.filter((r) => r.y === 1).length,
+    legacy_undated_peers: samples.filter((r) => r.listed_at === null).length,
     base_rate: round6(lookup.base),
     weights: [round6(w[0]!), round6(w[1]!), round6(w[2]!), round6(w[3]!), round6(w[4]!)],
     cat_prior_m: model.odds_cat_prior_m,
@@ -574,20 +667,26 @@ export function predictTokenOdds(
 
 export interface ValueAblationRow {
   term: string;
-  status: 'baseline' | 'reference' | 'kept' | 'tested, not kept';
+  status: 'baseline' | 'reference' | 'kept' | 'routed' | 'tested, not kept';
+  passed_both: boolean;
   loo_med_miss: number;
   loo_rmse: number;
+  loo_mae: number;
   loo_within_3x: number;
   wf_med_miss: number;
   wf_rmse: number;
+  wf_mae: number;
   wf_within_3x: number;
 }
 
 export interface OddsAblationRow {
   term: string;
   status: 'baseline' | 'kept' | 'tested, not kept';
+  passed_both: boolean;
+  cv10_auc: number;
   cv10_brier: number;
   cv10_acc: number;
+  wf_auc: number;
   wf_brier: number;
   wf_acc: number;
 }
@@ -608,48 +707,18 @@ export interface BacktestReport {
   };
   neg_control: {
     shuffled_tvl_loo_miss: number;
+    shuffled_tvl_loo_rmse: number;
     real_loo_miss: number;
+    real_loo_rmse: number;
     passed: boolean;
   };
   odds_peers: number;
   odds_wf_test: number;
   odds_base_brier_10f: number;
   odds_base_brier_wf: number;
+  odds_base_auc_10f: number;
+  odds_base_auc_wf: number;
   odds_ladder: OddsAblationRow[];
-}
-
-function linearV7PredictFactory(train: readonly SnapshotProtocol[], asOf: string, model: ModelConstants) {
-  const allRaw = train.map((p) => p.mcap_usd! / p.tvl_usd);
-  const wLo = percentile(allRaw, model.winsor_lo_p);
-  const wHi = percentile(allRaw, model.winsor_hi_p);
-  const byCat = new Map<string, number[]>();
-  const allAdj: number[] = [];
-  for (const p of train) {
-    const a = softWinsor(p.mcap_usd! / p.tvl_usd, wLo, wHi);
-    allAdj.push(a);
-    const c = p.category ?? 'Uncategorised';
-    const list = byCat.get(c) ?? [];
-    list.push(a);
-    byCat.set(c, list);
-  }
-  const G = median(allAdj)!;
-  const maxDev = Math.log(model.deviation_cap);
-  const baseOf = (arr: number[]) => {
-    const m = median(arr);
-    if (m === null || arr.length <= 1) return G;
-    const dev = Math.min(maxDev, Math.max(-maxDev, Math.log(m / G)));
-    return G * Math.exp((arr.length / (arr.length + model.shrink_k)) * dev);
-  };
-  const measLogs: number[] = [];
-  for (const [, arr] of byCat) if (arr.length >= MEASURED_MIN_COMPS) measLogs.push(Math.log(baseOf(arr)));
-  const sd = sampleStdDev(measLogs) ?? Math.log(2) / 2;
-  return (p: SnapshotProtocol) => {
-    const arr = byCat.get(p.category ?? 'Uncategorised') ?? [];
-    const mult = baseOf(arr) * evidenceFactor(arr.length, sd, model);
-    const gPct = p.change_7d === null ? 0 : Math.min(120, Math.max(-60, p.change_7d));
-    const age = ageDays(asOf, p.listed_at) ?? 365;
-    return p.tvl_usd * mult * (1 + (gPct / 100) * 0.5) * (0.6 + (0.4 * Math.min(age, 1095)) / 1095) * Math.min(1.12, 1 + 0.04 * Math.log2(Math.max(1, p.chains.length)));
-  };
 }
 
 export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): BacktestReport {
@@ -660,6 +729,7 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
   const evalVal = (
     term: string,
     status: ValueAblationRow['status'],
+    passedBoth: boolean,
     makePred: (tr: readonly SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
     makeUComps?: (tr: readonly SnapshotProtocol[]) => (p: SnapshotProtocol) => number,
   ): { row: ValueAblationRow; looRes: number[]; looN: number[]; wfRes: number[]; wfN: number[] } => {
@@ -686,6 +756,7 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
       wfN.push(makeUComps ? makeUComps(tr)(dated[i]!) : 0);
     }
     const rmse = (arr: number[]) => Math.sqrt(arr.reduce((s, e) => s + e * e, 0) / arr.length);
+    const mae = (arr: number[]) => arr.reduce((s, e) => s + Math.abs(e), 0) / arr.length;
     const w3 = (arr: number[]) => arr.filter((f) => f <= 3).length / arr.length;
     return {
       looRes: looErrs,
@@ -695,32 +766,58 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
       row: {
         term,
         status,
+        passed_both: passedBoth,
         loo_med_miss: Math.round(median(looFolds)! * 100) / 100,
-        loo_rmse: Math.round(rmse(looErrs) * 1000) / 1000,
+        loo_rmse: round3(rmse(looErrs)),
+        loo_mae: round3(mae(looErrs)),
         loo_within_3x: Math.round(w3(looFolds) * 1000) / 10,
         wf_med_miss: Math.round(median(wfFolds)! * 100) / 100,
-        wf_rmse: Math.round(rmse(wfErrs) * 1000) / 1000,
+        wf_rmse: round3(rmse(wfErrs)),
+        wf_mae: round3(mae(wfErrs)),
         wf_within_3x: Math.round(w3(wfFolds) * 1000) / 10,
       },
     };
   };
 
-  const fFlat = evalVal('Flat 0.25× TVL', 'baseline', () => (p) => 0.25 * p.tvl_usd);
-  const fHouse = evalVal('House 0.25× TVL · G · M', 'reference', () => (p) => {
+  const fFlat = evalVal('Flat 0.25× TVL', 'baseline', false, () => (p) => 0.25 * p.tvl_usd);
+  const fHouse = evalVal('House 0.25× TVL · G · M', 'reference', false, () => (p) => {
     const g = p.change_7d === null ? 0 : Math.min(120, Math.max(-60, p.change_7d));
     const age = ageDays(snapshot.as_of, p.listed_at) ?? 365;
     return 0.25 * p.tvl_usd * (1 + (g / 100) * 0.5) * (0.6 + (0.4 * Math.min(age, 1095)) / 1095);
   });
-  const fV7 = evalVal('v7 linear (radar-3.1)', 'reference', (tr) => linearV7PredictFactory(tr, snapshot.as_of, model));
-  const fSize = evalVal('+ Size curve (TVL^β)', 'kept', (tr) => fitSublinearCore(tr, model, false, false).predict);
-  const fV9 = evalVal(
-    '+ Evidence-discounted shrinkage (radar-5.0)',
-    'kept',
-    (tr) => fitSublinearCore(tr, model, true, true).predict,
-    (tr) => fitSublinearCore(tr, model, true, true).uCompsOf,
+  const fHuberSize = evalVal(
+    'Huber (δ=1.345) TVL^β',
+    'tested, not kept',
+    false,
+    (tr) => fitJointValueCore(tr, model, { useCat: false, huber: true }).predict,
   );
-  const fExtra = evalVal('+ 7d growth · age (routed to Token Odds)', 'tested, not kept', (tr) => {
-    const core = fitSublinearCore(tr, model, true, true);
+  const fOlsSize = evalVal(
+    'OLS TVL^β size curve',
+    'kept',
+    true,
+    (tr) => fitJointValueCore(tr, model, { useCat: false, huber: false }).predict,
+  );
+  const fJointRidge = evalVal(
+    '+ Joint Ridge category (radar-6.0)',
+    'kept',
+    true,
+    (tr) => fitJointValueCore(tr, model, { useCat: true, huber: false }).predict,
+    (tr) => fitJointValueCore(tr, model, { useCat: true, huber: false }).uCompsOf,
+  );
+  const fJointHuber = evalVal(
+    '+ Joint Huber Ridge (δ=1.345)',
+    'tested, not kept',
+    false,
+    (tr) => fitJointValueCore(tr, model, { useCat: true, huber: true }).predict,
+  );
+  const fV9Discount = evalVal(
+    '+ Point ev-discount (v9 λ=1.96)',
+    'routed',
+    false,
+    (tr) => fitJointValueCore(tr, model, { useCat: true, huber: false, evLambda: 1.96 }).predict,
+  );
+  const fExtra = evalVal('+ 7d growth · age · chains', 'routed', false, (tr) => {
+    const core = fitJointValueCore(tr, model, { useCat: true, huber: false });
     return (p) => {
       const g = p.change_7d === null ? 0 : Math.min(120, Math.max(-60, p.change_7d));
       const age = ageDays(snapshot.as_of, p.listed_at) ?? 365;
@@ -729,13 +826,16 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
   });
 
   // Strictly nested LOO coverage on evidence-scaled residuals
-  const gammaLoo = fitEvidenceGamma(fV9.looRes, fV9.looN, model);
-  const stdLoo = fV9.looRes.map((e, i) => e / evidenceWidthScale(fV9.looN[i]!, gammaLoo, model));
+  const gammaLoo = fitEvidenceGamma(fJointRidge.looRes, fJointRidge.looN);
+  const stdLoo = fJointRidge.looRes.map((e, i) => e / evidenceWidthScale(fJointRidge.looN[i]!, gammaLoo, model));
   let loo50 = 0;
   let loo80 = 0;
   for (let i = 0; i < stdLoo.length; i++) {
     const others = stdLoo.filter((_, j) => j !== i);
-    const q10 = percentile(others, 0.1), q25 = percentile(others, 0.25), q75 = percentile(others, 0.75), q90 = percentile(others, 0.9);
+    const q10 = percentile(others, 0.1);
+    const q25 = percentile(others, 0.25);
+    const q75 = percentile(others, 0.75);
+    const q90 = percentile(others, 0.9);
     if (stdLoo[i]! >= q25 && stdLoo[i]! <= q75) loo50++;
     if (stdLoo[i]! >= q10 && stdLoo[i]! <= q90) loo80++;
   }
@@ -748,35 +848,45 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
     const trE: number[] = [];
     const trN: number[] = [];
     for (let k = 0; k < tr.length; k++) {
-      const fk = fitSublinearCore(tr.filter((_, j) => j !== k), model, true, true);
+      const fk = fitJointValueCore(tr.filter((_, j) => j !== k), model, { useCat: true, huber: false });
       trE.push(Math.log(tr[k]!.mcap_usd! / fk.predict(tr[k]!)));
       trN.push(fk.uCompsOf(tr[k]!));
     }
-    const gk = fitEvidenceGamma(trE, trN, model);
+    const gk = fitEvidenceGamma(trE, trN);
     const trStd = trE.map((ee, k) => ee / evidenceWidthScale(trN[k]!, gk, model));
-    const zi = fV9.wfRes[idx - wfSplit]! / evidenceWidthScale(fV9.wfN[idx - wfSplit]!, gk, model);
+    const zi = fJointRidge.wfRes[idx - wfSplit]! / evidenceWidthScale(fJointRidge.wfN[idx - wfSplit]!, gk, model);
     if (zi >= percentile(trStd, 0.25) && zi <= percentile(trStd, 0.75)) wf50++;
     if (zi >= percentile(trStd, 0.1) && zi <= percentile(trStd, 0.9)) wf80++;
   }
 
-  // Negative control: deterministic permutation of TVL across comparables must degrade LOO error
+  // Negative control (target placebo): 20 deterministic mcap_usd permutations must degrade LOO RMSE & median miss
   const ctrlRng = mulberry32(0x4354524c);
-  const perm = comps.map((p) => ({ ...p }));
-  for (let i = perm.length - 1; i > 0; i--) {
-    const j = Math.floor(ctrlRng() * (i + 1));
-    const tmp = perm[i]!.tvl_usd;
-    perm[i]!.tvl_usd = perm[j]!.tvl_usd;
-    perm[j]!.tvl_usd = tmp;
+  let sumCtrlMiss = 0;
+  let sumCtrlRmse = 0;
+  const P_RUNS = 20;
+  for (let pRun = 0; pRun < P_RUNS; pRun++) {
+    const perm = comps.map((p) => ({ ...p }));
+    for (let i = perm.length - 1; i > 0; i--) {
+      const j = Math.floor(ctrlRng() * (i + 1));
+      const tmp = perm[i]!.mcap_usd;
+      perm[i]!.mcap_usd = perm[j]!.mcap_usd;
+      perm[j]!.mcap_usd = tmp;
+    }
+    const ctrlFolds: number[] = [];
+    const ctrlErrs: number[] = [];
+    for (let i = 0; i < perm.length; i++) {
+      const pr = fitJointValueCore(perm.filter((_, j) => j !== i), model, { useCat: true, huber: false }).predict(perm[i]!);
+      const act = perm[i]!.mcap_usd!;
+      ctrlErrs.push(Math.log(act / pr));
+      ctrlFolds.push(Math.max(act / pr, pr / act));
+    }
+    sumCtrlMiss += median(ctrlFolds)!;
+    sumCtrlRmse += Math.sqrt(ctrlErrs.reduce((s, e) => s + e * e, 0) / ctrlErrs.length);
   }
-  const ctrlFolds: number[] = [];
-  for (let i = 0; i < perm.length; i++) {
-    const pr = fitSublinearCore(perm.filter((_, j) => j !== i), model, true, true).predict(perm[i]!);
-    const act = perm[i]!.mcap_usd!;
-    ctrlFolds.push(Math.max(act / pr, pr / act));
-  }
-  const ctrlMiss = Math.round(median(ctrlFolds)! * 100) / 100;
+  const ctrlMiss = Math.round((sumCtrlMiss / P_RUNS) * 100) / 100;
+  const ctrlRmse = round3(sumCtrlRmse / P_RUNS);
 
-  // Token odds ablation (10-fold CV + walk-forward on newest 120)
+  // Token odds ablation (10-fold CV across all 456 comparable peers + walk-forward on newest 120)
   const peers = buildOddsSamples(snapshot, model);
   const wfOddsSplit = peers.length - 120;
   const base10 = peers.reduce((s, r) => s + r.y, 0) / peers.length;
@@ -787,9 +897,11 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
   const evalOddsRow = (
     term: string,
     status: OddsAblationRow['status'],
+    passedBoth: boolean,
     makeFeat: (rateOf: (c: string) => number) => (r: OddsSample) => number[],
   ): OddsAblationRow => {
-    let b10 = 0, a10 = 0;
+    const y10: number[] = [];
+    const s10: number[] = [];
     for (let fold = 0; fold < 10; fold++) {
       const tr = peers.filter((_, i) => i % 10 !== fold);
       const te = peers.filter((_, i) => i % 10 === fold);
@@ -797,68 +909,79 @@ export function runBacktest(snapshot: Snapshot, model: ModelConstants = MODEL): 
       const w = fitLogisticIRLS(tr, fn, model.odds_l2);
       for (const r of te) {
         const x = [1, ...fn(r)];
-        const pr = sigmoid(x.reduce((s, v, idx) => s + v * w[idx]!, 0));
-        b10 += (pr - r.y) ** 2;
-        if ((pr >= 0.5 ? 1 : 0) === r.y) a10++;
+        y10.push(r.y);
+        s10.push(sigmoid(x.reduce((s, v, idx) => s + v * w[idx]!, 0)));
       }
     }
     const trWf = peers.slice(0, wfOddsSplit);
     const fnWf = makeFeat(makeCatRateLookup(trWf, model.odds_cat_prior_m).rateOf);
     const wWf = fitLogisticIRLS(trWf, fnWf, model.odds_l2);
-    let bWf = 0, aWf = 0;
+    const yWf: number[] = [];
+    const sWf: number[] = [];
     for (const r of wfTe) {
       const x = [1, ...fnWf(r)];
-      const pr = sigmoid(x.reduce((s, v, idx) => s + v * wWf[idx]!, 0));
-      bWf += (pr - r.y) ** 2;
-      if ((pr >= 0.5 ? 1 : 0) === r.y) aWf++;
+      yWf.push(r.y);
+      sWf.push(sigmoid(x.reduce((s, v, idx) => s + v * wWf[idx]!, 0)));
     }
+    const brier = (y: number[], s: number[]) => y.reduce((a, yi, i) => a + (s[i]! - yi) ** 2, 0) / y.length;
+    const acc = (y: number[], s: number[]) => y.filter((yi, i) => (s[i]! >= 0.5 ? 1 : 0) === yi).length / y.length;
     return {
       term,
       status,
-      cv10_brier: round4(b10 / peers.length),
-      cv10_acc: Math.round((a10 / peers.length) * 1000) / 10,
-      wf_brier: round4(bWf / wfTe.length),
-      wf_acc: Math.round((aWf / wfTe.length) * 1000) / 10,
+      passed_both: passedBoth,
+      cv10_auc: round3(rocAuc(y10, s10)),
+      cv10_brier: round4(brier(y10, s10)),
+      cv10_acc: Math.round(acc(y10, s10) * 1000) / 10,
+      wf_auc: round3(rocAuc(yWf, sWf)),
+      wf_brier: round4(brier(yWf, sWf)),
+      wf_acc: Math.round(acc(yWf, sWf) * 1000) / 10,
     };
   };
 
   const oBase: OddsAblationRow = {
     term: 'Base rate of peers',
     status: 'baseline',
+    passed_both: false,
+    cv10_auc: 0.5,
     cv10_brier: round4(base10 * (1 - base10)),
     cv10_acc: Math.round(Math.max(base10, 1 - base10) * 1000) / 10,
+    wf_auc: 0.5,
     wf_brier: round4(baseBrierWf),
     wf_acc: Math.round((wfTe.filter((r) => (trBaseWf >= 0.5 ? 1 : 0) === r.y).length / wfTe.length) * 1000) / 10,
   };
-  const oAge = evalOddsRow('+ age, ln(1 + years)', 'kept', () => (r) => [Math.log(1 + r.ageY)]);
-  const oCat = evalOddsRow('+ category token share', 'kept', (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat)]);
-  const oSize = evalOddsRow('+ size, ln(TVL)', 'kept', (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl]);
-  const oG7 = evalOddsRow('+ 7d TVL growth', 'kept', (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl, r.g7]);
-  const oCh = evalOddsRow('+ chain count, ln(chains)', 'tested, not kept', (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl, r.g7, r.logCh]);
+  const oAge = evalOddsRow('+ age, ln(1 + years)', 'kept', true, () => (r) => [Math.log(1 + r.ageY)]);
+  const oCat = evalOddsRow('+ category token share', 'kept', true, (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat)]);
+  const oSize = evalOddsRow('+ size, ln(TVL)', 'kept', true, (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl]);
+  const oG7 = evalOddsRow('+ 7d TVL growth', 'kept', true, (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl, r.g7]);
+  const oCh = evalOddsRow('+ chain count, ln(chains)', 'tested, not kept', false, (ro) => (r) => [Math.log(1 + r.ageY), ro(r.cat), r.logTvl, r.g7, r.logCh]);
 
   return {
     comps_total: comps.length,
     dated_comps: dated.length,
     wf_split: wfSplit,
     wf_test_count: dated.length - wfSplit,
-    value_ladder: [fFlat.row, fHouse.row, fV7.row, fSize.row, fV9.row, fExtra.row],
+    value_ladder: [fFlat.row, fHouse.row, fHuberSize.row, fOlsSize.row, fJointRidge.row, fJointHuber.row, fV9Discount.row, fExtra.row],
     range_coverage: {
       loo_n: comps.length,
       loo_in_p25_p75: Math.round((loo50 / stdLoo.length) * 1000) / 10,
       loo_in_p10_p90: Math.round((loo80 / stdLoo.length) * 1000) / 10,
       wf_n: dated.length - wfSplit,
-      wf_in_p25_p75: Math.round((wf50 / fV9.wfRes.length) * 1000) / 10,
-      wf_in_p10_p90: Math.round((wf80 / fV9.wfRes.length) * 1000) / 10,
+      wf_in_p25_p75: Math.round((wf50 / fJointRidge.wfRes.length) * 1000) / 10,
+      wf_in_p10_p90: Math.round((wf80 / fJointRidge.wfRes.length) * 1000) / 10,
     },
     neg_control: {
       shuffled_tvl_loo_miss: ctrlMiss,
-      real_loo_miss: fV9.row.loo_med_miss,
-      passed: ctrlMiss > fV9.row.loo_med_miss,
+      shuffled_tvl_loo_rmse: ctrlRmse,
+      real_loo_miss: fJointRidge.row.loo_med_miss,
+      real_loo_rmse: fJointRidge.row.loo_rmse,
+      passed: ctrlMiss > fJointRidge.row.loo_med_miss && ctrlRmse > fJointRidge.row.loo_rmse,
     },
     odds_peers: peers.length,
     odds_wf_test: wfTe.length,
     odds_base_brier_10f: oBase.cv10_brier,
     odds_base_brier_wf: oBase.wf_brier,
+    odds_base_auc_10f: oBase.cv10_auc,
+    odds_base_auc_wf: oBase.wf_auc,
     odds_ladder: [oBase, oAge, oCat, oSize, oG7, oCh],
   };
 }

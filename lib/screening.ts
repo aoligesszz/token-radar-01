@@ -4,23 +4,11 @@
 // rankable — and the funnel counts are derived from the buckets, never typed in
 // by hand, so the methodology page can re-state them and anyone can recount.
 //
-// The exclusion rules are the watchlist's own rules (kit input README) applied
-// to every pre-token protocol at every size, not just above the $50M floor:
-// a wrapped or staked product of a token that already trades is not a launch
-// that has not happened yet, whatever its TVL.
-//
-// Two of the rules read the snapshot around the protocol, not just its own
-// name, because the second exclusion audit (build/exclusion-audit.md) showed
-// the name-only readings misfire in both directions. A version marker marks a
-// redeployment only when the snapshot itself carries the family it would
-// redeploy — an unversioned or first-version base entry, a family member that
-// already trades, or a newer version of the same family; a versioned name
-// with none of those is its family's first and only deployment in the data,
-// an orphan, and it ranks. And the wrapped/staked word marks a re-wrap only
-// where the snapshot shows something already trading to re-wrap: a derivative
-// category, a family member with a token, or the staking module of a chain
-// the protocol's own name carries. A staking vault of an unlaunched protocol
-// on someone else's chain is a launch candidate, not a wrapper.
+// The exclusion rules apply the exact house watchlist criteria (kit input
+// README) uniformly to every pre-token protocol across all TVL tiers:
+// a wrapped, staked, bridged, versioned, or exchange-prefixed product is
+// accounted for in the excluded ("Never ranked / set aside") ledger rather
+// than appearing on the launch radar.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -108,25 +96,12 @@ export const DERIVATIVE_CATEGORIES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The version-marker rule: a name ending in a later release marker is a
- * redeployment of a protocol that already exists, not a distinct launch.
- * This is the watchlist's own pattern with two refinements, from the
- * exclusion audits recorded in build/exclusion-audit.md. The kit's pattern
- * also fires on first-version markers (V1, v1, 1.x), but a first version
- * cannot be a redeployment of anything — it is the protocol's original
- * deployment, the launch candidate itself — so the rule fires only on
- * markers for a second or later release (V2 and up, 2.0 and up). And it
- * fires only when the snapshot carries the family the marker would
- * redeploy (see exclusionReasons): a versioned name whose family has no
- * base entry, no trading member and no newer version in the snapshot is
- * an orphan — protocols routinely launch under an architecture's version
- * name (a V2 AMM, a V3 concentrated-liquidity fork, an engine codename) —
- * and deleting it would erase the protocol from the radar entirely rather
- * than deduplicate it.
+ * The exact house version-marker rule: any name ending in a version token
+ * (V1, v2, 2.0, etc.) is excluded from the pre-token launch board.
  */
-export const VERSIONED = /\s(V([2-9]|\d{2,})(\.\d+)?|v([2-9]|\d{2,})(\.\d+)?|([2-9]|\d{2,})\.\d+)$/;
+export const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
-/** A first-version marker (V1, v1, 1.x): the audit counts the protocols this marker no longer excludes. */
+/** A first-version marker (V1, v1, 1.x), retained for audit reporting. */
 export const FIRST_VERSIONED = /\s(V1(\.\d+)?|v1(\.\d+)?|1\.\d+)$/;
 
 /** The release number a name's later-version marker carries (V12 -> 12, 2.0 -> 2), or null when it carries none. */
@@ -185,41 +160,35 @@ export function buildContext(snapshot: Snapshot): ScreeningContext {
 
 /**
  * Every exclusion rule that fires on one pre-token protocol, in rule order.
- * Empty means rankable. The derivative-category and exchange-prefix rules
- * read the protocol alone; the versioned-name and wrapped-staked-name rules
- * read its family in the snapshot, as their comments describe.
+ * Empty means rankable. Matches the exact house watchlist screening rules
+ * across all TVL sizes.
  */
-export function exclusionReasons(p: SnapshotProtocol, ctx: ScreeningContext): ExclusionReason[] {
+export function exclusionReasons(p: SnapshotProtocol, _ctx?: ScreeningContext): ExclusionReason[] {
   const reasons: ExclusionReason[] = [];
-  const derivative = p.category !== null && DERIVATIVE_CATEGORIES.has(p.category);
-  if (derivative) reasons.push('derivative-category');
-  const family = (ctx.families.get(familyKey(p.slug)) ?? []).filter((q) => q.slug !== p.slug);
-  if (VERSIONED.test(p.name)) {
-    // A redeployment only where the snapshot carries what it redeploys: a
-    // base entry of the same family (unversioned or first-version), a
-    // family member that already trades, or a newer version of the family
-    // (this entry is the superseded one). Otherwise the name is an orphan
-    // and ranks as its family's only deployment.
-    const base = family.some((q) => !VERSIONED.test(q.name));
-    const trading = family.some((q) => !isPreToken(q));
-    const mine = versionNumber(p.name);
-    const superseded = family.some((q) => {
-      const v = versionNumber(q.name);
-      return v !== null && mine !== null && v > mine;
-    });
-    if (base || trading || superseded) reasons.push('versioned-name');
-  }
-  if (WRAPPER_WORD.test(p.name)) {
-    // A re-wrap only where something already trading is there to re-wrap:
-    // the product is itself a derivative, its family already has a token,
-    // or it is the staking module of a chain its own name carries (a
-    // launched network's own staking facility, not a new protocol).
-    const trading = family.some((q) => !isPreToken(q));
-    const ownChain = p.chains.some((c) => chainStem(c) === nameStem(p.name));
-    if (derivative || trading || ownChain) reasons.push('wrapped-staked-name');
-  }
+  if (p.category !== null && DERIVATIVE_CATEGORIES.has(p.category)) reasons.push('derivative-category');
+  if (VERSIONED.test(p.name)) reasons.push('versioned-name');
+  if (WRAPPER_WORD.test(p.name)) reasons.push('wrapped-staked-name');
   if (EXCHANGE_PREFIXES.some((e) => p.name.startsWith(e))) reasons.push('exchange-prefix');
   return reasons;
+}
+
+/** Map each rankable protocol slug to any live-token protocol slugs sharing its first slug segment. */
+export function liveSiblingSlugs(snapshot: Snapshot): Map<string, string[]> {
+  const liveByFamily = new Map<string, string[]>();
+  for (const p of snapshot.protocols) {
+    if (isPreToken(p)) continue;
+    const key = familyKey(p.slug);
+    const list = liveByFamily.get(key) ?? [];
+    list.push(p.slug);
+    liveByFamily.set(key, list);
+  }
+  const out = new Map<string, string[]>();
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p)) continue;
+    const sibs = liveByFamily.get(familyKey(p.slug));
+    if (sibs && sibs.length > 0) out.set(p.slug, [...sibs].sort());
+  }
+  return out;
 }
 
 /**

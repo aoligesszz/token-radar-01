@@ -253,12 +253,17 @@ function feesFor(chain: string): { setup: string; weekly: string } {
 /** Chains whose per-transaction fees sit between mainnet and the near-free tier. */
 const MID_FEE_CHAINS: ReadonlySet<string> = new Set(['BNB Chain', 'BSC', 'Avalanche', 'Polygon', 'Fantom', 'Cronos', 'Celo', 'Moonbeam']);
 
+/** Fees by chain for the 12w benchmark: numeric USD aligned identically between steps and farmEconomics. */
 function numericFeesFor(chain: string): { setup_usd: number; weekly_usd: number } {
   if (chain === 'Ethereum') return { setup_usd: 16, weekly_usd: 6 };
   if (chain === 'Bitcoin' || chain === 'Lightning Network') return { setup_usd: 3, weekly_usd: 2 };
   if (chain === 'Stellar' || chain === 'Ripple') return { setup_usd: 0.5, weekly_usd: 0.25 };
   if (MID_FEE_CHAINS.has(chain)) return { setup_usd: 3.5, weekly_usd: 1 };
   return { setup_usd: 1, weekly_usd: 0.5 };
+}
+
+function fmtUsd(n: number): string {
+  return Number.isInteger(n) ? `$${n.toLocaleString('en-US')}` : `$${n.toFixed(2)}`;
 }
 
 /** The core action of each playbook, written for the protocol, chain and asset it is given. */
@@ -436,12 +441,9 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.find((c) => LOW_FEE_CHAINS.has(c)) ?? p.chains[0]!;
 }
 
-/** How much capital one farm position needs, from the protocol's own TVL. */
-function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+/** Benchmark working capital aligned identically with ECON_DEFAULTS.deposit ($10,000, pro-rata in UI). */
+function capitalFor(_p: SnapshotProtocol): number {
+  return ECON_DEFAULTS.deposit;
 }
 
 /** How long the plan's window runs, from the protocol's age: younger protocols get a longer window. */
@@ -492,6 +494,7 @@ export interface FarmEconomics {
   expected_drop_usd: number;
   fees_usd: number;
   tbill_usd: number;
+  total_cost_usd: number;
   hours: number;
   net_cash_usd: number;
   net_usd: number;
@@ -511,12 +514,13 @@ export function farmEconomics(
   const expectedDrop = impliedUsd * tokenOdds * (opts.drop_pct / 100) * slice;
   const feesUsd = fm.setup_gas_usd + fm.weekly_gas_usd * opts.horizon_wk;
   const tbillUsd = opts.deposit * opts.tbill_apr * (opts.horizon_wk / 52);
+  const totalCostUsd = feesUsd + tbillUsd;
   const hours = fm.setup_hours + fm.weekly_hours * opts.horizon_wk;
   const netCash = expectedDrop - feesUsd;
-  const netUsd = expectedDrop - feesUsd - tbillUsd;
+  const netUsd = expectedDrop - totalCostUsd;
   const netPerHour = hours > 0 ? netUsd / hours : 0;
   const denom = impliedUsd * tokenOdds * slice;
-  const beDrop = denom > 0 ? ((feesUsd + tbillUsd) / denom) * 100 : null;
+  const beDrop = denom > 0 ? (totalCostUsd / denom) * 100 : null;
   const verdict: 'FARM' | 'THIN' | 'SKIP' =
     netUsd > 0 && netPerHour >= opts.hurdle_hr ? 'FARM' : netCash > 0 ? 'THIN' : 'SKIP';
   return {
@@ -524,6 +528,7 @@ export function farmEconomics(
     expected_drop_usd: Math.round(expectedDrop * 100) / 100,
     fees_usd: Math.round(feesUsd * 100) / 100,
     tbill_usd: Math.round(tbillUsd * 100) / 100,
+    total_cost_usd: Math.round(totalCostUsd * 100) / 100,
     hours: Math.round(hours * 100) / 100,
     net_cash_usd: Math.round(netCash * 100) / 100,
     net_usd: Math.round(netUsd * 100) / 100,
@@ -605,18 +610,22 @@ export function farmMeta(p: SnapshotProtocol, age: number | null): FarmMeta {
  * derived from the protocol's own record and nothing else.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
-  const { book, capital, hold, bridgeSource, bridgeDest, chain, asset, fees } = farmPlanContext(p, age);
+  const { book, capital, hold, bridgeSource, bridgeDest, chain, asset } = farmPlanContext(p, age);
+  const numFees = numericFeesFor(chain);
+  const wkCount = ECON_DEFAULTS.horizon_wk;
+  const tbillCost = Math.round(capital * ECON_DEFAULTS.tbill_apr * (wkCount / 52) * 100) / 100;
+  const weeklyGasTotal = Math.round(numFees.weekly_usd * wkCount * 100) / 100;
   const multiChain =
     p.chains.length > 1
       ? book === 'chain' && bridgeDest !== undefined
         ? ` ${p.name} lists ${p.chains.length} chains; this plan bridges from ${bridgeSource} to ${bridgeDest} and works on the far side.`
-        : ` ${p.name} lists ${p.chains.length} chains; work on ${chain} only${chain !== p.chains[0] ? ' — the cheapest of its own chains for a small position' : ''}, one chain done properly beats five done thinly.`
+        : ` ${p.name} lists ${p.chains.length} chains; work on ${chain} only${chain !== p.chains[0] ? ' — the cheapest of its own chains for fee efficiency' : ''}, one chain done properly beats five done thinly.`
       : '';
   const pick = PICK[book]?.(chain, asset);
   const risk = RISK[book];
   const coreAction =
     book === 'chain' && bridgeDest !== undefined
-      ? `Bridge $${capital} of ${asset} from ${bridgeSource} to ${bridgeDest} through ${p.name} and use the bridged funds in one app on the far side.`
+      ? `Bridge $${capital.toLocaleString('en-US')} of ${asset} from ${bridgeSource} to ${bridgeDest} through ${p.name} and use the bridged funds in one app on the far side.`
       : CORE_ACTION[book](p.name, chain, capital, asset);
   const core = coreAction + (pick ? ` ${pick}` : '') + (risk ? ` ${risk}` : '');
   const holdVariant = HOLD[book]?.(p.name, book === 'chain' && bridgeDest !== undefined ? bridgeDest : chain, hold, capital);
@@ -624,11 +633,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     holdVariant !== undefined
       ? {
           text: `${holdVariant.text}${book === 'chain' || book === 'cedfi' || book === 'paynetwork' ? ` ${CARE_ACTION[book]}` : ''}`,
-          cost: holdVariant.cost,
+          cost: `${fmtUsd(tbillCost)} 4% T-bill opportunity cost (${wkCount}w benchmark) plus ${holdVariant.cost}`,
         }
       : {
-          text: `Hold the position for at least ${hold} days. ${CARE_ACTION[book]}`,
-          cost: `the $${capital} stays in the position, at the risks named in step 2`,
+          text: `Hold the position for at least ${hold} days (${wkCount}w benchmark). ${CARE_ACTION[book]}`,
+          cost: `${fmtUsd(tbillCost)} 4% T-bill opportunity cost (${wkCount}w) while $${capital.toLocaleString('en-US')} stays at step-2 risk`,
         };
   const setupWallet =
     book === 'paynetwork'
@@ -637,50 +646,50 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   return [
     {
       text: `Set up ${setupWallet} that holds only the funds you plan to farm with, and keep its seed phrase offline on paper.${multiChain}`,
-      cost: 'nothing — creating a wallet and writing down its seed phrase is offline work; no transaction is made and no fee falls due',
-      time: '5 minutes',
+      cost: '$0 (offline work; no transaction made)',
+      time: '10 minutes (0.17h)',
     },
     {
-      text: `${core} The amount is this plan’s own sizing by TVL tier, not a protocol minimum.`,
-      cost: `$${capital} of capital and ${fees.setup}`,
-      time: '15 minutes to set up',
+      text: `${core} Benchmark deposit $${capital.toLocaleString('en-US')} scales pro-rata in the dashboard calculator, not a protocol minimum.`,
+      cost: `$${capital.toLocaleString('en-US')} working capital + ${fmtUsd(numFees.setup_usd)} ${chain} setup gas`,
+      time: '15 minutes (0.25h)',
     },
     book === 'privacy'
       ? {
-          text: `Do nothing weekly: ${WEEKLY_ACTION[book]}. No points, eligibility or airdrop rules are published for this protocol; leaving a privacy deposit untouched is this plan’s own standard for what real use looks like.`,
-          cost: 'nothing; no transaction is made',
-          time: 'no weekly session',
+          text: `Do nothing weekly: ${WEEKLY_ACTION[book]}. No points, eligibility or airdrop rules are published for this protocol; leaving a privacy deposit untouched is this plan’s own standard.`,
+          cost: '$0 weekly gas (0 transactions)',
+          time: '0h/week (0.0h over 12w)',
         }
       : {
-          text: `Repeat one small action each week: ${WEEKLY_ACTION[book]} on ${p.name}, from the same wallet every time. No points, eligibility or airdrop rules are published for this protocol; the weekly rhythm is this plan’s own standard for what real use looks like.`,
-          cost: fees.weekly,
-          time: '10 minutes a week',
+          text: `Repeat one small action each week: ${WEEKLY_ACTION[book]} on ${p.name}, from the same wallet. No points or airdrop rules are published; the weekly rhythm is this plan’s own standard.`,
+          cost: `${fmtUsd(numFees.weekly_usd)}/week gas (${fmtUsd(weeklyGasTotal)} over ${wkCount}w)`,
+          time: `10 minutes/week (2.0h over ${wkCount}w)`,
         },
     {
       text: `${holdStep.text} ${WINDOW_NOTE}`,
       cost: holdStep.cost,
-      time: `${hold} days`,
+      time: `${hold}d min (${wkCount}w eval)`,
     },
     book === 'paynetwork'
       ? {
-          text: `${p.name} is an open protocol, not a company: it has no official site, no support desk and no rewards to claim. Any “claim now” message, post or ad in its name is theft by construction; learn how the network works only from documentation you reach by your own navigation.`,
-          cost: 'checking costs nothing, and never pay anyone to claim',
-          time: '10 minutes',
+          text: `${p.name} is an open protocol, not a company: it has no official site, no support desk and no rewards to claim. Any “claim now” message, post or ad in its name is theft by construction; verify only via independent docs.`,
+          cost: '$0 (never pay anyone to claim)',
+          time: '5 minutes (0.08h)',
         }
       : {
-          text: `If ${p.name} ever offers rewards, the only safe place to learn of them is its official site, reached by your own bookmark — never a claim link from a message, a social post or a search ad. Treat any “claim now” message as theft until the official site itself says otherwise.`,
-          cost: 'checking costs nothing, and never pay anyone to claim',
-          time: '10 minutes',
+          text: `If ${p.name} ever offers rewards, verify only on its official site reached by your own bookmark — never a claim link from a message, post or ad. Treat any “claim now” link as theft.`,
+          cost: '$0 (never pay anyone to claim)',
+          time: '5 minutes (0.08h)',
         },
     {
       text:
         book === 'payments'
-          ? `Log the account, the dates and the amounts in a farm log, so the activity can be repeated, audited or unwound without guesswork.`
+          ? `Log the account, dates, fees and balances in a farm log so the position can be audited or unwound cleanly.`
           : book === 'paynetwork'
-            ? `Log the wallet, the channel and the dates in a farm log, so the activity can be repeated, audited or unwound without guesswork.`
-            : `Log the wallet, the dates and every transaction hash in a farm log, so the position can be repeated, audited or unwound without guesswork.`,
-      cost: 'nothing but the log',
-      time: '5 minutes',
+            ? `Log the wallet, channel, dates and fees in a farm log so the position can be audited or closed cleanly.`
+            : `Log the wallet, dates, gas paid and transaction hashes in a farm log so the position can be audited or unwound cleanly.`,
+      cost: `$0 log (~${fmtUsd(numFees.setup_usd)} exit gas on unwind)`,
+      time: '5 minutes (audit/log)',
     },
   ];
 }

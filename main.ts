@@ -1,13 +1,14 @@
-// Token radar (radar-5.0): sublinear size power-law (TVL^beta) + two-stage
-// empirical-Bayes category residual shrinkage + centered evidence discounting
-// + evidence-widened intervals + 200-refit bootstrap rank ranges + peer-record
-// token launch odds + live farm net economics, fitted & dual-tested from snapshot.
+// Token radar (radar-6.0): Joint Ridge size-curve (TVL^beta) + category
+// shrinkage benchmarked head-to-head against Huber IRLS (every value and
+// odds term kept only if passing BOTH LOO/CV10 and Walk-Forward), evidence-
+// widened intervals + 200-refit bootstrap rank ranges, peer-record token
+// odds with ROC AUC, 758-protocol coverage ledger, and costed farm plans.
 
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FIRST_VERSIONED, isComparable, parseSnapshot, screen, VERSIONED, WRAPPER_WORD, type SnapshotProtocol } from './lib/screening.ts';
+import { isComparable, liveSiblingSlugs, parseSnapshot, screen, VERSIONED, WRAPPER_WORD, type SnapshotProtocol } from './lib/screening.ts';
 import {
   boardIssue, buildBoard, calibrate, evidenceWidthScale, fitTokenOdds, impliedValue, MODEL, MODEL_VERSION, runBacktest, runBootstrap,
   type ModelConstants,
@@ -49,14 +50,14 @@ function numArg(name: string, fallback: number, min: number, inclusive = true): 
 
 const activeModel: ModelConstants = {
   ...MODEL,
-  shrink_k: numArg('shrink-k', MODEL.shrink_k, 0, true),
+  ridge_cat_l2: numArg('ridge-l2', MODEL.ridge_cat_l2, 0, true),
   evidence_k: numArg('evidence-k', MODEL.evidence_k, 0, false),
-  evidence_lambda: numArg('evidence-lambda', MODEL.evidence_lambda, 0, true),
-  evidence_ref_n: numArg('evidence-ref-n', MODEL.evidence_ref_n, 0, true),
+  odds_l2: numArg('odds-l2', MODEL.odds_l2, 0, true),
 };
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const screening = screen(snapshot);
+const siblingMap = liveSiblingSlugs(snapshot);
 const calibration = calibrate(snapshot, activeModel);
 const oddsModel = fitTokenOdds(snapshot, activeModel);
 const backtest = runBacktest(snapshot, activeModel);
@@ -86,20 +87,20 @@ function sensitivity(): { combos: number; min_overlap: number; max_move: number;
   const label = (s: number): string => (s === 1 ? 'base' : s < 1 ? '−30%' : '+30%');
   let combos = 0, minOverlap = base.length, maxMove = 0;
   let worst: string | null = null;
-  for (const sk of scales) {
-    for (const ek of scales) {
-      for (const lam of scales) {
+  for (const l2s of scales) {
+    for (const eks of scales) {
+      for (const ols of scales) {
         combos++;
         const t = topSlugs({
           ...activeModel,
-          shrink_k: Math.round(activeModel.shrink_k * sk),
-          evidence_k: Math.max(1, Math.round(activeModel.evidence_k * ek)),
-          evidence_lambda: activeModel.evidence_lambda * lam,
+          ridge_cat_l2: Math.round(activeModel.ridge_cat_l2 * l2s * 10) / 10,
+          evidence_k: Math.max(1, Math.round(activeModel.evidence_k * eks)),
+          odds_l2: Math.round(activeModel.odds_l2 * ols * 100) / 100,
         });
         const overlap = t.filter((s) => base.includes(s)).length;
         if (overlap < minOverlap) {
           minOverlap = overlap;
-          worst = `shrink_k ${label(sk)}, ev_k ${label(ek)}, λ ${label(lam)}`;
+          worst = `ridge_l2 ${label(l2s)}, ev_k ${label(eks)}, odds_l2 ${label(ols)}`;
         }
         for (let i = 0; i < t.length; i++) {
           const j = base.indexOf(t[i]!);
@@ -131,27 +132,13 @@ function universe(): { extra_count: number; extra_ranks: number[]; extra_in_top2
 }
 
 function exclusionAudit() {
-  const admittedFirst = screening.rankable.filter((p) => FIRST_VERSIONED.test(p.name));
-  const admittedOrphan = screening.rankable.filter((p) => VERSIONED.test(p.name));
-  const admittedWrapper = screening.rankable.filter((p) => WRAPPER_WORD.test(p.name));
-  const versioned = screening.excluded.filter((e) => e.reasons.includes('versioned-name'));
-  const rankableSlugs = new Set(screening.rankable.map((p) => p.slug));
-  const fam = (slug: string): string => slug.split('-')[0]!.toLowerCase();
-  let withBase = 0, superseded = 0;
-  for (const e of versioned) {
-    const siblings = snapshot.protocols.filter((q) => q.slug !== e.slug && fam(q.slug) === fam(e.slug));
-    if (siblings.some((q) => !VERSIONED.test(q.name))) withBase += 1;
-    else if (siblings.some((q) => rankableSlugs.has(q.slug))) superseded += 1;
-  }
   return {
     examined: screening.funnel.pre_token,
-    admitted_first_version: admittedFirst.length,
-    admitted_orphan_versioned: admittedOrphan.length,
-    admitted_wrapper_word: admittedWrapper.length,
-    versioned_fired: versioned.length + admittedOrphan.length,
-    versioned_still_excluded: versioned.length,
-    versioned_with_base: withBase,
-    versioned_superseded: superseded,
+    excluded: screening.funnel.excluded,
+    rankable: screening.funnel.rankable,
+    versioned_ranked: screening.rankable.filter((p) => VERSIONED.test(p.name)).length,
+    wrapper_ranked: screening.rankable.filter((p) => WRAPPER_WORD.test(p.name)).length,
+    sibling_flagged: screening.rankable.filter((p) => (siblingMap.get(p.slug)?.length ?? 0) > 0).length,
     exchange_sole_reason: screening.excluded.filter((e) => e.reasons.length === 1 && e.reasons[0] === 'exchange-prefix').length,
     wrapper_sole_reason: screening.excluded.filter((e) => e.reasons.length === 1 && e.reasons[0] === 'wrapped-staked-name').length,
   };
@@ -192,28 +179,20 @@ const scatterComps = snapshot.protocols
 const excludedTop = screening.excluded
   .slice()
   .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
-  .slice(0, 5)
+  .slice(0, 8)
   .map((e) => ({ name: e.name, tvl_usd: e.tvl_usd, category: e.category, reasons: e.reasons }));
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
-const evidenceSchedule = [0, 1, 2, 3, 5, 9, 14].map((n) => {
-  const gap = Math.max(
-    0,
-    activeModel.evidence_k / (n + activeModel.evidence_k) -
-      (activeModel.evidence_ref_n > 0 ? activeModel.evidence_k / (activeModel.evidence_ref_n + activeModel.evidence_k) : 0),
-  );
-  return {
-    n,
-    ev_factor: round4(activeModel.evidence_lambda <= 0 ? 1 : Math.exp(-activeModel.evidence_lambda * calibration.category_log_sd * gap)),
-    width_scale: round4(evidenceWidthScale(n, calibration.evidence_width_gamma, activeModel)),
-  };
-});
+const evidenceSchedule = [0, 1, 2, 3, 5, 9, 14].map((n) => ({
+  n,
+  width_scale: round4(evidenceWidthScale(n, calibration.evidence_width_gamma, activeModel)),
+}));
 
 const boardJsonText = `${JSON.stringify({ rows: board })}\n`;
 const boardSeal = createHash('sha256').update(boardJsonText).digest('hex').slice(0, 8);
-const measuredCats = calibration.categories.filter((c) => c.comps >= 5);
-const zeroFactor = calibration.categories.find((c) => c.comps === 0)?.factor ?? 1;
-const measuredInversions = measuredCats.filter((c) => c.factor < zeroFactor).length;
+const allKeptDualPassed =
+  backtest.value_ladder.filter((r) => r.status === 'kept').every((r) => r.passed_both) &&
+  backtest.odds_ladder.filter((r) => r.status === 'kept').every((r) => r.passed_both);
 
 const rowsData = board.map((r) => {
   const p = bySlug.get(r.slug)!;
@@ -231,6 +210,7 @@ const rowsData = board.map((r) => {
     age_days: r.age_days,
     implied_value_usd: r.implied_value_usd,
     watchlist: watchlist.has(r.slug),
+    sibling_live: siblingMap.get(r.slug) ?? [],
     evidence: { mcap_usd: r.mcap_usd, gecko_id: r.gecko_id, symbol: r.symbol },
     model: r.model,
     farm_meta: fm,
@@ -252,15 +232,18 @@ const radar = {
     watchlist_covered: screening.funnel.watchlist_covered,
     watchlist_size: screening.funnel.watchlist_size,
     ledger_total: screening.funnel.total,
-    measured_inversions: measuredInversions,
-    measured_categories: measuredCats.length,
+    live_token: screening.funnel.live_token,
+    excluded: screening.funnel.excluded,
     derivative_ranked: 0,
+    versioned_ranked: screening.rankable.filter((p) => VERSIONED.test(p.name)).length,
+    all_kept_dual_passed: allKeptDualPassed,
   },
   funnel: screening.funnel,
   calibration,
   bootstrap: {
     runs: bootstrap.runs,
     beta_sd: bootstrap.beta_sd,
+    huber_beta_sd: bootstrap.huber_beta_sd,
     beta_p10: bootstrap.beta_p10,
     beta_p90: bootstrap.beta_p90,
     median_rank_span_80: bootstrap.median_rank_span_80,
@@ -333,12 +316,14 @@ const farmCounts = {
   SKIP: rowsData.filter((r) => r.econ_default.verdict === 'SKIP').length,
 };
 
+const vKept = backtest.value_ladder.find((r) => r.term.includes('radar-6.0'))!;
+const oKept = backtest.odds_ladder.filter((r) => r.status === 'kept').slice(-1)[0]!;
 const rc = backtest.range_coverage;
 process.stdout.write(
-  `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${board.length} ranked (${screening.funnel.watchlist_covered}/${screening.funnel.watchlist_size} wl), ` +
-    `beta=${calibration.beta} LOO=x${backtest.value_ladder[4]!.loo_med_miss} WF=x${backtest.value_ladder[4]!.wf_med_miss} ` +
+  `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${board.length} ranked (${screening.funnel.watchlist_covered}/${screening.funnel.watchlist_size} wl, ${screening.funnel.excluded} excl), ` +
+    `beta=${calibration.beta}(Huber=${calibration.huber_beta}) LOO=r${vKept.loo_rmse}/x${vKept.loo_med_miss} WF=r${vKept.wf_rmse}/x${vKept.wf_med_miss} ` +
     `RH=${rc.loo_in_p25_p75}/${rc.loo_in_p10_p90}%(WF:${rc.wf_in_p25_p75}/${rc.wf_in_p10_p90}%) ` +
-    `Brier=${backtest.odds_ladder[4]!.cv10_brier}/${backtest.odds_ladder[4]!.wf_brier} boot=${bootstrap.runs} ` +
+    `OddsAUC=${oKept.cv10_auc}/${oKept.wf_auc} Brier=${oKept.cv10_brier}/${oKept.wf_brier} boot=${bootstrap.runs} ` +
     `ctrl=x${backtest.neg_control.shuffled_tvl_loo_miss}(${backtest.neg_control.passed ? 'ok' : 'fail'}) ` +
     `farm=${farmCounts.FARM}F/${farmCounts.THIN}T/${farmCounts.SKIP}S seal=${boardSeal}\n`,
 );
