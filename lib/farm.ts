@@ -1,51 +1,10 @@
 // Farm plans, generated programmatically for every ranked protocol: one of
 // twenty-six playbook families chosen by the protocol's own category, a
-// working chain chosen from its own chain list, a capital tier from its
-// TVL, a fee tier from its chain and a holding window from its age. Six
-// steps each, every step carrying a cost and a time, in the board gate's
-// 20..600 characters.
-//
-// Honesty rules are constraints of this generator, not aspirations:
-//   - It never asserts a mechanism the snapshot cannot show. No protocol here
-//     is said to run weekly snapshots, points, qualifying actions or a
-//     rewards page; where a plan uses a weekly rhythm, a holding window or a
-//     capital amount, the step itself says that is this plan's own rule, not
-//     a requirement the protocol publishes.
-//   - It never quotes an APY or a fee the snapshot does not carry, and never
-//     prints a URL. Fees are the wallet's own network costs, as ranges per
-//     chain, with congestion said out loud where it applies. Setting up a
-//     wallet is offline work and is priced at nothing: the first fee a plan
-//     ever charges is the first on-chain transaction, in step 2.
-//   - The working chain is the cheapest of the protocol's own chains that
-//     can carry the plan: where a protocol lists a low-fee chain of its own
-//     (a Base, Arbitrum, Optimism or Solana deployment), the plan works
-//     there, not on mainnet by list order — a $50 position cannot survive
-//     $40–135 of mainnet gas, and a plan that ignores that is not a plan.
-//   - The working asset matches the chain and the protocol's own economy:
-//     BTC on Bitcoin, Lightning and the Bitcoin-native layers, the native
-//     asset on chains whose protocols work in it (TAO on Bittensor, XRP on
-//     the XRP Ledger, FLR on Flare), USDC on the chains where it is the
-//     working stablecoin; a step never names an asset its chain cannot hold.
-//   - Risky families carry their risk in the step that creates the risk:
-//     liquidation for lending, CDP and perpetuals, impermanent loss for
-//     liquidity, depeg for stablecoins, settlement to zero for predictions,
-//     custody for centralised products.
-//   - A payments plan follows the shape the snapshot shows, never the
-//     category label alone: a card issuer is an account product by
-//     construction and keeps the account plan, but a payments protocol
-//     whose working chain is a self-custody network (Bitcoin, the Lightning
-//     Network) has no provider and no account to fund — its plan opens
-//     payment channels from a wallet whose keys the user holds and pays
-//     over the network, and it never sends the reader to an "official
-//     site" an open protocol does not have.
-//   - A dex plan is split by the same rule: a protocol filed under Dexs
-//     whose working chain is a subnet-staking network takes no liquidity
-//     position at all — its users stake the chain's native asset into a
-//     subnet and earn that subnet's emissions — so its plan acquires the
-//     asset, stakes it, tends the stake and unstakes it, and never speaks
-//     of pools to provide to, swaps or impermanent loss.
-//   - Nothing teaches wash activity: no transfers between your own wallets
-//     as a qualifying action, no payments you would not make anyway.
+// working chain chosen from its own chain list, a capital tier aligned with
+// the dashboard calculator ($10,000 pro-rata), a chain- and complexity-aware
+// fee & time model, and a holding window from its age. Six steps each,
+// every step carrying an exact cost and time in the board gate's 20..600
+// character range.
 
 import type { SnapshotProtocol } from './screening.ts';
 
@@ -93,7 +52,6 @@ export type Playbook =
   | 'privacy'
   | 'generic';
 
-/** Category to playbook, exact on the snapshot's category strings: an auditable table, not a guess. */
 const CATEGORY_PLAYBOOK: Record<string, Playbook> = {
   Lending: 'lending',
   'Uncollateralized Lending': 'credit',
@@ -156,51 +114,42 @@ export function playbookFor(category: string | null): Playbook {
   return 'generic';
 }
 
-/**
- * Chains whose own deployments a plan prefers over an expensive first
- * listing: the low-fee tier — layer-2s, sidechains and cheap layer-1s where
- * a full round of interactions costs less than a single mainnet one. The
- * set is the plan's own fee judgement, stated here; a protocol is only ever
- * moved onto a chain it lists itself.
- */
-const LOW_FEE_CHAINS: ReadonlySet<string> = new Set([
-  'Base', 'Arbitrum', 'Optimism', 'Scroll', 'Linea', 'zkSync Era', 'Mantle', 'Blast', 'Mode', 'Taiko',
-  'Sonic', 'Ink', 'Unichain', 'Abstract', 'Arc', 'Monad', 'Berachain', 'Plasma', 'Solana', 'Polygon',
-  'BNB Chain', 'BSC', 'Avalanche', 'Celo', 'Stellar', 'Sui', 'Aptos', 'Sei', 'Near', 'Gnosis', 'Metis',
-  'Aurora', 'Fraxtal', 'World Chain', 'Zora', 'Arbitrum Nova', 'Cronos', 'Fantom', 'Moonbeam',
+const ULTRA_LOW_CHAINS: ReadonlySet<string> = new Set([
+  'Solana', 'Sui', 'Aptos', 'Sei', 'Near', 'Hyperliquid L1', 'Stellar', 'Ripple', 'Ronin', 'Proton', 'TON', 'Algorand',
 ]);
 
-/**
- * Chains that are self-custody networks rather than account platforms: a
- * wallet on one of these holds keys, not an account, and there is no
- * provider whose hands a balance could sit in. A payments-category
- * protocol whose working chain is one of these is an open payment network
- * (the paynetwork playbook), not an account product — unless its category
- * is Crypto Card Issuer, which is an account product by construction
- * whatever chain it lists. The split reads the snapshot's own fields
- * (category, chains) and nothing else.
- */
-const SELF_CUSTODY_NETWORK_CHAINS: ReadonlySet<string> = new Set(['Bitcoin', 'Lightning Network']);
+const L2_CHAINS: ReadonlySet<string> = new Set([
+  'Base', 'Arbitrum', 'Optimism', 'Scroll', 'Linea', 'zkSync Era', 'Mantle', 'Blast', 'Mode', 'Taiko',
+  'Sonic', 'Ink', 'Unichain', 'Abstract', 'Arc', 'Monad', 'Berachain', 'Plasma', 'Fraxtal', 'World Chain',
+  'Zora', 'Arbitrum Nova', 'Metis',
+]);
 
-/**
- * Chains whose native economy is staking into subnetworks rather than
- * trading in pools: each subnet keeps a pool of its own token against the
- * chain's native asset, which is why the snapshot files these protocols
- * under Dexs, but the position a user actually holds is a stake
- * denominated in the subnet's token — no liquidity share, no pool range,
- * nothing to market-make. A dex-filed protocol worked on one of these
- * chains follows the subnet playbook. The split reads the snapshot's own
- * fields (the category, via the playbook table, and the chains) and
- * nothing else.
- */
+const MID_FEE_CHAINS: ReadonlySet<string> = new Set([
+  'BNB Chain', 'BSC', 'Binance', 'Avalanche', 'Polygon', 'Tron', 'Flare', 'Bittensor', 'Provenance',
+  'Fantom', 'Cronos', 'Celo', 'Moonbeam', 'Gnosis',
+]);
+
+const LOW_FEE_CHAINS: ReadonlySet<string> = new Set([
+  ...ULTRA_LOW_CHAINS,
+  ...L2_CHAINS,
+  ...MID_FEE_CHAINS,
+]);
+
+const NON_EVM_WALLET_CHAINS: ReadonlySet<string> = new Set([
+  'Bitcoin', 'Lightning Network', 'Bittensor', 'Stellar', 'Ripple',
+]);
+
+const COMPLEX_PLAYBOOKS: ReadonlySet<Playbook> = new Set([
+  'dex', 'lending', 'cdp', 'derivatives', 'chain', 'basis',
+]);
+
+const SIMPLE_PLAYBOOKS: ReadonlySet<Playbook> = new Set([
+  'curator', 'rwa', 'stablecoin', 'staking', 'cedfi', 'privacy',
+]);
+
+const SELF_CUSTODY_NETWORK_CHAINS: ReadonlySet<string> = new Set(['Bitcoin', 'Lightning Network']);
 const SUBNET_STAKING_CHAINS: ReadonlySet<string> = new Set(['Bittensor']);
 
-/**
- * Chains whose protocols work in the chain's native asset rather than in a
- * USDC the chain does not natively carry: the asset a step on that chain
- * must name. Bitcoin layers settle in BTC; Bittensor in TAO; the XRP
- * Ledger in XRP; Flare in FLR.
- */
 const NATIVE_WORKING_ASSET: ReadonlyMap<string, string> = new Map([
   ['Bitcoin', 'BTC'],
   ['Lightning Network', 'BTC'],
@@ -211,7 +160,6 @@ const NATIVE_WORKING_ASSET: ReadonlyMap<string, string> = new Map([
   ['Flare', 'FLR'],
 ]);
 
-/** The native asset of a chain, for the playbooks that take the chain itself as the asset (privacy pools). */
 const NATIVE_ASSET: ReadonlyMap<string, string> = new Map([
   ['Ethereum', 'ETH'],
   ['Base', 'ETH'],
@@ -227,12 +175,10 @@ const NATIVE_ASSET: ReadonlyMap<string, string> = new Map([
   ['BSC', 'BNB'],
 ]);
 
-/** The working asset for a chain: its native working asset where it has one, USDC elsewhere. */
 function assetFor(chain: string): string {
   return NATIVE_WORKING_ASSET.get(chain) ?? 'USDC';
 }
 
-/** The wallet a chain calls for. */
 function walletFor(chain: string): string {
   if (chain === 'Bitcoin' || chain === 'Lightning Network') return 'a fresh Bitcoin wallet';
   if (chain === 'Solana') return 'a fresh Solana wallet';
@@ -241,32 +187,80 @@ function walletFor(chain: string): string {
   return 'a fresh wallet';
 }
 
-/** Fee wording and ranges by chain, for the wallet's own transactions; not every chain calls it gas. */
-function feesFor(chain: string): { setup: string; weekly: string } {
-  if (chain === 'Ethereum') return { setup: 'about $8–25 of gas, depending on congestion', weekly: 'about $3–10 of gas a week, depending on congestion' };
-  if (chain === 'Bitcoin' || chain === 'Lightning Network') return { setup: 'about $1–5 of network fees, depending on mempool congestion', weekly: 'about $1–3 of network fees a week' };
-  if (chain === 'Stellar' || chain === 'Ripple') return { setup: 'network fees under $1 in total', weekly: 'network fees under $1 a week' };
-  if (MID_FEE_CHAINS.has(chain)) return { setup: 'about $2–5 of gas', weekly: 'about $1 of gas a week' };
-  return { setup: 'about $1 of gas', weekly: 'under $1 of gas a week' };
+/** Chain- and playbook-complexity-aware network fees in USD, identical across steps and farmEconomics. */
+function numericFeesFor(chain: string, book: Playbook): { setup_usd: number; weekly_usd: number } {
+  let setupBase = 1.5;
+  let weeklyBase = 0.5;
+  if (chain === 'Ethereum') {
+    setupBase = 18.0;
+    weeklyBase = 6.0;
+  } else if (chain === 'Bitcoin' || chain === 'Lightning Network') {
+    setupBase = 4.0;
+    weeklyBase = 2.0;
+  } else if (ULTRA_LOW_CHAINS.has(chain)) {
+    setupBase = 0.4;
+    weeklyBase = 0.15;
+  } else if (L2_CHAINS.has(chain)) {
+    setupBase = 1.2;
+    weeklyBase = 0.35;
+  } else if (MID_FEE_CHAINS.has(chain)) {
+    setupBase = 2.5;
+    weeklyBase = 0.75;
+  }
+  const mult = COMPLEX_PLAYBOOKS.has(book) ? 1.5 : SIMPLE_PLAYBOOKS.has(book) ? 1.0 : 1.2;
+  return {
+    setup_usd: Math.round(setupBase * mult * 100) / 100,
+    weekly_usd: book === 'privacy' ? 0 : Math.round(weeklyBase * mult * 100) / 100,
+  };
 }
 
-/** Chains whose per-transaction fees sit between mainnet and the near-free tier. */
-const MID_FEE_CHAINS: ReadonlySet<string> = new Set(['BNB Chain', 'BSC', 'Avalanche', 'Polygon', 'Fantom', 'Cronos', 'Celo', 'Moonbeam']);
+/** Snapshot-derived setup & weekly effort in exact minutes based on playbook complexity and chain profile. */
+function effortFor(book: Playbook, chainsCount: number, chain: string): {
+  step1Min: number;
+  step2Min: number;
+  weeklyMin: number;
+  setupHours: number;
+  weeklyHours: number;
+} {
+  const step1Min = chainsCount > 3 || NON_EVM_WALLET_CHAINS.has(chain) ? 15 : 10;
+  let step2Min = 15;
+  if (book === 'derivatives' || book === 'chain') step2Min = 30;
+  else if (book === 'cdp' || book === 'basis' || book === 'prediction' || book === 'subnet') step2Min = 25;
+  else if (
+    book === 'dex' || book === 'lending' || book === 'yield' || book === 'btc' ||
+    book === 'network' || book === 'credit' || book === 'collateral' || book === 'otc'
+  ) {
+    step2Min = 20;
+  }
+  let weeklyMin = 8;
+  if (book === 'privacy') weeklyMin = 0;
+  else if (book === 'derivatives') weeklyMin = 18;
+  else if (book === 'cdp' || book === 'basis' || book === 'prediction' || book === 'chain') weeklyMin = 15;
+  else if (book === 'dex' || book === 'lending' || book === 'credit' || book === 'collateral' || book === 'subnet' || book === 'otc') weeklyMin = 12;
+  else if (book === 'curator' || book === 'rwa' || book === 'stablecoin' || book === 'cedfi' || book === 'btc' || book === 'insurance') weeklyMin = 6;
 
-/** Fees by chain for the 12w benchmark: numeric USD aligned identically between steps and farmEconomics. */
-function numericFeesFor(chain: string): { setup_usd: number; weekly_usd: number } {
-  if (chain === 'Ethereum') return { setup_usd: 16, weekly_usd: 6 };
-  if (chain === 'Bitcoin' || chain === 'Lightning Network') return { setup_usd: 3, weekly_usd: 2 };
-  if (chain === 'Stellar' || chain === 'Ripple') return { setup_usd: 0.5, weekly_usd: 0.25 };
-  if (MID_FEE_CHAINS.has(chain)) return { setup_usd: 3.5, weekly_usd: 1 };
-  return { setup_usd: 1, weekly_usd: 0.5 };
+  const setupMin = step1Min + step2Min + 10; // includes step 5 (5m) + step 6 (5m)
+  return {
+    step1Min,
+    step2Min,
+    weeklyMin,
+    setupHours: Math.round((setupMin / 60) * 1e4) / 1e4,
+    weeklyHours: Math.round((weeklyMin / 60) * 1e4) / 1e4,
+  };
+}
+
+function feesFor(chain: string, book: Playbook): { setup: string; weekly: string } {
+  const f = numericFeesFor(chain, book);
+  return {
+    setup: `${fmtUsd(f.setup_usd)} on ${chain}`,
+    weekly: book === 'privacy' ? '$0/week' : `${fmtUsd(f.weekly_usd)}/week`,
+  };
 }
 
 function fmtUsd(n: number): string {
   return Number.isInteger(n) ? `$${n.toLocaleString('en-US')}` : `$${n.toFixed(2)}`;
 }
 
-/** The core action of each playbook, written for the protocol, chain and asset it is given. */
 const CORE_ACTION: Record<Playbook, (name: string, chain: string, capital: number, asset: string) => string> = {
   lending: (name, chain, capital, asset) => `Supply $${capital} of ${asset} to ${name} on ${chain}, then borrow a small amount against it and repay, so both sides of the market see the wallet.`,
   credit: (name, chain, capital, asset) => `Supply $${capital} of ${asset} to one of ${name}'s pools on ${chain}: the capital funds borrowers the protocol itself underwrites, and the supply position is the wallet's track record.`,
@@ -296,7 +290,6 @@ const CORE_ACTION: Record<Playbook, (name: string, chain: string, capital: numbe
   generic: (name, chain, capital, asset) => `Deposit $${capital} of ${asset} into ${name} on ${chain} and keep the position open in the farming wallet.`,
 };
 
-/** How to choose among a protocol's own offerings, for the families that offer more than one. */
 const PICK: Partial<Record<Playbook, (chain: string, asset: string) => string>> = {
   lending: (chain, asset) => `Use the ${asset} market its own interface lists on ${chain}.`,
   credit: (chain) => `Use the largest pool its own interface lists on ${chain}.`,
@@ -309,7 +302,6 @@ const PICK: Partial<Record<Playbook, (chain: string, asset: string) => string>> 
   insurance: (chain) => `Use the largest underwriting pool its own interface lists on ${chain}.`,
 };
 
-/** The risk created by the core action, stated in the step that creates it, for the families that carry one. */
 const RISK: Partial<Record<Playbook, string>> = {
   lending: 'Risk: a borrowed position can be liquidated if prices move; keep the borrow small against the supply.',
   credit: 'Risk: an underwritten pool can default or pause withdrawals; this is credit exposure, not a savings account.',
@@ -339,7 +331,6 @@ const RISK: Partial<Record<Playbook, string>> = {
   generic: 'Risk: the deposit sits in smart contracts and is not guaranteed.',
 };
 
-/** The weekly repeat action of each playbook: one small, real action on the protocol itself. */
 const WEEKLY_ACTION: Record<Playbook, string> = {
   lending: 'one small supply, borrow or repay',
   credit: 'one small additional supply or a claim of pool yield',
@@ -369,7 +360,6 @@ const WEEKLY_ACTION: Record<Playbook, string> = {
   generic: 'one small deposit',
 };
 
-/** The position-care action of each playbook: what to watch while the window runs. */
 const CARE_ACTION: Record<Playbook, string> = {
   lending: 'Check the position weekly and keep its health factor comfortably above the liquidation line the interface shows.',
   credit: 'Check the pool page weekly; underwritten pools can pause withdrawals, so know the exit terms before you need them.',
@@ -399,54 +389,46 @@ const CARE_ACTION: Record<Playbook, string> = {
   generic: 'Check the position weekly on the protocol’s own page and keep it in good standing.',
 };
 
-/** How the holding window reads for each family: a deposit held, a margin balance kept, an account used. */
 const HOLD: Partial<Record<Playbook, (name: string, chain: string, hold: number, capital: number) => { text: string; cost: string }>> = {
-  derivatives: (name, chain, hold, capital) => ({
+  derivatives: (_name, _chain, hold, capital) => ({
     text: `Keep the margin deposit in the account for at least ${hold} days and trade only in short sessions inside that window; no position is left open between sessions.`,
     cost: `the $${capital} stays as margin, at the risks named in step 2`,
   }),
-  prediction: (name, chain, hold, capital) => ({
+  prediction: (_name, _chain, hold, capital) => ({
     text: `Keep taking small positions across at least ${hold} days, holding each to settlement rather than closing early.`,
     cost: `the $${capital} in open positions can settle to zero`,
   }),
-  payments: (name, chain, hold, capital) => ({
+  payments: (_name, _chain, hold) => ({
     text: `Keep the account in ordinary use for at least ${hold} days: payments you would make anyway, through the same account, spread across the window.`,
     cost: 'no position is held; the balance is working money, not an investment',
   }),
-  paynetwork: (name, chain, hold, capital) => ({
+  paynetwork: (_name, _chain, hold) => ({
     text: `Keep at least one channel open for at least ${hold} days and the wallet in ordinary use across the window: payments you would make anyway, routed over the network.`,
     cost: 'the channel balance stays in your own wallet; nothing is held by a provider',
   }),
-  chain: (name, chain, hold, capital) => ({
+  chain: (_name, chain, hold, capital) => ({
     text: `Keep the bridged funds working on ${chain} for at least ${hold} days before bridging back.`,
     cost: `the $${capital} stays on the far side, at bridge and contract risk`,
   }),
-  cedfi: (name, chain, hold, capital) => ({
+  cedfi: (_name, _chain, hold, capital) => ({
     text: `Leave the deposit in place for at least ${hold} days.`,
     cost: `the $${capital} stays with the platform, at the custodial risk named in step 2`,
   }),
-  otc: (name, chain, hold, capital) => ({
+  otc: (_name, _chain, hold) => ({
     text: `Keep making small trades across at least ${hold} days, settling every one in full; a settled trade leaves no position behind — what carries across the window is the account’s trading record, not a holding.`,
     cost: 'no position is held between trades; each trade settles in full',
   }),
 };
 
-/**
- * The chain a plan works on: the first of the protocol's own chains that
- * sits in the low-fee tier, in the protocol's own order; failing that, the
- * first chain it names. A neutral phrase when it names none.
- */
 function chainOf(p: SnapshotProtocol): string {
   if (p.chains.length === 0) return 'its main chain';
   return p.chains.find((c) => LOW_FEE_CHAINS.has(c)) ?? p.chains[0]!;
 }
 
-/** Benchmark working capital aligned identically with ECON_DEFAULTS.deposit ($10,000, pro-rata in UI). */
 function capitalFor(_p: SnapshotProtocol): number {
   return ECON_DEFAULTS.deposit;
 }
 
-/** How long the plan's window runs, from the protocol's age: younger protocols get a longer window. */
 function holdDaysFor(age: number | null): number {
   if (age === null) return 30;
   if (age < 180) return 60;
@@ -454,11 +436,9 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
-/** The window is this plan's own rule; the step says so, with the rule itself, every time. */
 const WINDOW_NOTE =
   'The window is this plan’s own rule, set by the protocol’s age (60 days under six months old, 45 under a year, 30 beyond); the protocol publishes no such requirement.';
 
-/** Structured summary metadata of a protocol's farm plan for dashboard display, economics and CSV export. */
 export interface FarmMeta {
   chain: string;
   asset: string;
@@ -503,15 +483,15 @@ export interface FarmEconomics {
   verdict: 'FARM' | 'THIN' | 'SKIP';
 }
 
+/** Expected farm economics: impliedUsd ALREADY embeds token_odds (no double multiplication). */
 export function farmEconomics(
   impliedUsd: number,
   tvlUsd: number,
-  tokenOdds: number,
   fm: FarmMeta,
   opts: EconParams = ECON_DEFAULTS,
 ): FarmEconomics {
   const slice = opts.deposit / (tvlUsd + opts.deposit);
-  const expectedDrop = impliedUsd * tokenOdds * (opts.drop_pct / 100) * slice;
+  const expectedDrop = impliedUsd * (opts.drop_pct / 100) * slice;
   const feesUsd = fm.setup_gas_usd + fm.weekly_gas_usd * opts.horizon_wk;
   const tbillUsd = opts.deposit * opts.tbill_apr * (opts.horizon_wk / 52);
   const totalCostUsd = feesUsd + tbillUsd;
@@ -519,7 +499,7 @@ export function farmEconomics(
   const netCash = expectedDrop - feesUsd;
   const netUsd = expectedDrop - totalCostUsd;
   const netPerHour = hours > 0 ? netUsd / hours : 0;
-  const denom = impliedUsd * tokenOdds * slice;
+  const denom = impliedUsd * slice;
   const beDrop = denom > 0 ? (totalCostUsd / denom) * 100 : null;
   const verdict: 'FARM' | 'THIN' | 'SKIP' =
     netUsd > 0 && netPerHour >= opts.hurdle_hr ? 'FARM' : netCash > 0 ? 'THIN' : 'SKIP';
@@ -554,24 +534,9 @@ function farmPlanContext(p: SnapshotProtocol, age: number | null): FarmPlanConte
   const rawBook = playbookFor(p.category);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  // A bridge plan is worked from the chain the protocol's own liquidity
-  // sits on (its first listing) toward another of its chains — never "to"
-  // the chain it starts from. Every other plan works on the cheapest of
-  // the protocol's own chains, per chainOf.
   const bridgeSource = rawBook === 'chain' && p.chains.length > 0 ? p.chains[0]! : null;
   const bridgeDest = bridgeSource !== null ? p.chains.find((c) => c !== bridgeSource) : undefined;
   const chain = bridgeSource ?? chainOf(p);
-  // The payments family holds two shapes, told apart by the snapshot's own
-  // fields: an account product (a card issuer, or any payments protocol
-  // worked on an account-model chain) keeps the account plan; a payments
-  // protocol whose working chain is a self-custody network has no account
-  // to fund and no provider to hold a balance, so its plan is the network
-  // plan — channels opened from the user's own wallet, payments routed
-  // over the network itself.
-  // The dex family holds two shapes, told apart the same way: a dex-filed
-  // protocol worked on a subnet-staking chain holds no liquidity position
-  // — its stake sits in a subnet, denominated in the subnet's own token —
-  // so its plan is the subnet plan, not the pool plan.
   const book: Playbook =
     rawBook === 'payments' && p.category !== 'Crypto Card Issuer' && SELF_CUSTODY_NETWORK_CHAINS.has(chain)
       ? 'paynetwork'
@@ -580,16 +545,15 @@ function farmPlanContext(p: SnapshotProtocol, age: number | null): FarmPlanConte
         : rawBook;
   const workingChain = book === 'chain' && bridgeDest !== undefined ? `${chain} -> ${bridgeDest}` : chain;
   const asset = book === 'privacy' ? (NATIVE_ASSET.get(chain) ?? assetFor(chain)) : assetFor(chain);
-  const fees = feesFor(chain);
+  const fees = feesFor(chain, book);
   return { book, capital, hold, bridgeSource, bridgeDest, chain, workingChain, asset, fees };
 }
 
 /** Structured farm summary derived identically to farmSteps() for UI cards, economics and CSV export. */
 export function farmMeta(p: SnapshotProtocol, age: number | null): FarmMeta {
   const ctx = farmPlanContext(p, age);
-  const numFees = numericFeesFor(ctx.chain);
-  const weeklyHrs = ctx.book === 'privacy' ? 0 : 1 / 6;
-  const weeklyGas = ctx.book === 'privacy' ? 0 : numFees.weekly_usd;
+  const numFees = numericFeesFor(ctx.chain, ctx.book);
+  const eff = effortFor(ctx.book, p.chains.length, ctx.chain);
   return {
     chain: ctx.workingChain,
     asset: ctx.asset,
@@ -598,20 +562,18 @@ export function farmMeta(p: SnapshotProtocol, age: number | null): FarmMeta {
     setup_fee: ctx.fees.setup,
     weekly_fee: ctx.fees.weekly,
     setup_gas_usd: numFees.setup_usd,
-    weekly_gas_usd: weeklyGas,
-    setup_hours: 0.5,
-    weekly_hours: Math.round(weeklyHrs * 1e4) / 1e4,
+    weekly_gas_usd: numFees.weekly_usd,
+    setup_hours: eff.setupHours,
+    weekly_hours: eff.weeklyHours,
     playbook: ctx.book,
   };
 }
 
-/**
- * A protocol's farm plan: six steps, each an action with a cost and a time,
- * derived from the protocol's own record and nothing else.
- */
+/** A protocol's farm plan: six steps with snapshot-derived costs and exact times. */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const { book, capital, hold, bridgeSource, bridgeDest, chain, asset } = farmPlanContext(p, age);
-  const numFees = numericFeesFor(chain);
+  const numFees = numericFeesFor(chain, book);
+  const eff = effortFor(book, p.chains.length, chain);
   const wkCount = ECON_DEFAULTS.horizon_wk;
   const tbillCost = Math.round(capital * ECON_DEFAULTS.tbill_apr * (wkCount / 52) * 100) / 100;
   const weeklyGasTotal = Math.round(numFees.weekly_usd * wkCount * 100) / 100;
@@ -647,23 +609,23 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     {
       text: `Set up ${setupWallet} that holds only the funds you plan to farm with, and keep its seed phrase offline on paper.${multiChain}`,
       cost: '$0 (offline work; no transaction made)',
-      time: '10 minutes (0.17h)',
+      time: `${eff.step1Min} minutes (${(eff.step1Min / 60).toFixed(2)}h)`,
     },
     {
       text: `${core} Benchmark deposit $${capital.toLocaleString('en-US')} scales pro-rata in the dashboard calculator, not a protocol minimum.`,
       cost: `$${capital.toLocaleString('en-US')} working capital + ${fmtUsd(numFees.setup_usd)} ${chain} setup gas`,
-      time: '15 minutes (0.25h)',
+      time: `${eff.step2Min} minutes (${(eff.step2Min / 60).toFixed(2)}h)`,
     },
     book === 'privacy'
       ? {
           text: `Do nothing weekly: ${WEEKLY_ACTION[book]}. No points, eligibility or airdrop rules are published for this protocol; leaving a privacy deposit untouched is this plan’s own standard.`,
           cost: '$0 weekly gas (0 transactions)',
-          time: '0h/week (0.0h over 12w)',
+          time: `0h/week (0.00h over ${wkCount}w)`,
         }
       : {
           text: `Repeat one small action each week: ${WEEKLY_ACTION[book]} on ${p.name}, from the same wallet. No points or airdrop rules are published; the weekly rhythm is this plan’s own standard.`,
           cost: `${fmtUsd(numFees.weekly_usd)}/week gas (${fmtUsd(weeklyGasTotal)} over ${wkCount}w)`,
-          time: `10 minutes/week (2.0h over ${wkCount}w)`,
+          time: `${eff.weeklyMin} minutes/week (${((eff.weeklyMin * wkCount) / 60).toFixed(2)}h over ${wkCount}w)`,
         },
     {
       text: `${holdStep.text} ${WINDOW_NOTE}`,
@@ -684,12 +646,12 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
     {
       text:
         book === 'payments'
-          ? `Log the account, dates, fees and balances in a farm log so the position can be audited or unwound cleanly.`
+          ? 'Log the account, dates, fees and balances in a farm log so the position can be audited or unwound cleanly.'
           : book === 'paynetwork'
-            ? `Log the wallet, channel, dates and fees in a farm log so the position can be audited or closed cleanly.`
-            : `Log the wallet, dates, gas paid and transaction hashes in a farm log so the position can be audited or unwound cleanly.`,
+            ? 'Log the wallet, channel, dates and fees in a farm log so the position can be audited or closed cleanly.'
+            : 'Log the wallet, dates, gas paid and transaction hashes in a farm log so the position can be audited or unwound cleanly.',
       cost: `$0 log (~${fmtUsd(numFees.setup_usd)} exit gas on unwind)`,
-      time: '5 minutes (audit/log)',
+      time: '5 minutes (0.08h audit/log)',
     },
   ];
 }

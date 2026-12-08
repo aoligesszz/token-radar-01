@@ -1,8 +1,10 @@
-// Token radar (radar-6.0): Joint Ridge size-curve (TVL^beta) + category
-// shrinkage benchmarked head-to-head against Huber IRLS (every value and
-// odds term kept only if passing BOTH LOO/CV10 and Walk-Forward), evidence-
-// widened intervals + 200-refit bootstrap rank ranges, peer-record token
-// odds with ROC AUC, 758-protocol coverage ledger, and costed farm plans.
+// Token radar (radar-7.0): expected launch value = value_if_launched x token_odds.
+// Value_if_launched fits an OLS TVL^beta size curve with capped Empirical-Bayes
+// category shrinkage (k=5, +/-ln4) tested against Huber IRLS; token_odds fits
+// L2-logistic peer launch probability over age, category rate, TVL & 7d growth.
+// Both sub-models are dual-validated out-of-sample (LOO/CV10 + Walk-Forward),
+// paired with 200-refit joint bootstrap rank ranges, 758-protocol coverage
+// accounting, and differentiated costed farm economics.
 
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -50,7 +52,7 @@ function numArg(name: string, fallback: number, min: number, inclusive = true): 
 
 const activeModel: ModelConstants = {
   ...MODEL,
-  ridge_cat_l2: numArg('ridge-l2', MODEL.ridge_cat_l2, 0, true),
+  cat_shrink_k: numArg('shrink-k', MODEL.cat_shrink_k, 0, true),
   evidence_k: numArg('evidence-k', MODEL.evidence_k, 0, false),
   odds_l2: numArg('odds-l2', MODEL.odds_l2, 0, true),
 };
@@ -61,7 +63,7 @@ const siblingMap = liveSiblingSlugs(snapshot);
 const calibration = calibrate(snapshot, activeModel);
 const oddsModel = fitTokenOdds(snapshot, activeModel);
 const backtest = runBacktest(snapshot, activeModel);
-const bootstrap = runBootstrap(snapshot, screening, activeModel);
+const bootstrap = runBootstrap(snapshot, screening, oddsModel, activeModel);
 const board = buildBoard(snapshot, screening, calibration, oddsModel, activeModel, bootstrap);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -72,35 +74,45 @@ if (issue !== null) {
 const watchlist = new Set(snapshot.watchlist);
 const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
 
-function topSlugs(model: ModelConstants): string[] {
+function topSlugs(model: ModelConstants, om: ReturnType<typeof fitTokenOdds>): string[] {
   const cal = calibrate(snapshot, model);
   return screening.rankable
-    .map((p) => ({ slug: p.slug, v: impliedValue(p, snapshot, cal, oddsModel, model).implied }))
+    .map((p) => ({ slug: p.slug, v: impliedValue(p, snapshot, cal, om, model).implied }))
     .sort((a, b) => b.v - a.v || (a.slug < b.slug ? -1 : 1))
     .slice(0, 20)
     .map((r) => r.slug);
 }
 
 function sensitivity(): { combos: number; min_overlap: number; max_move: number; worst: string | null } {
-  const base = topSlugs(activeModel);
+  const base = topSlugs(activeModel, oddsModel);
   const scales = [0.7, 1, 1.3];
   const label = (s: number): string => (s === 1 ? 'base' : s < 1 ? '−30%' : '+30%');
-  let combos = 0, minOverlap = base.length, maxMove = 0;
+  const oddsCache = new Map<number, ReturnType<typeof fitTokenOdds>>();
+  let combos = 0;
+  let minOverlap = base.length;
+  let maxMove = 0;
   let worst: string | null = null;
-  for (const l2s of scales) {
+  for (const sks of scales) {
     for (const eks of scales) {
       for (const ols of scales) {
         combos++;
-        const t = topSlugs({
+        const oddsL2 = Math.round(activeModel.odds_l2 * ols * 100) / 100;
+        const m: ModelConstants = {
           ...activeModel,
-          ridge_cat_l2: Math.round(activeModel.ridge_cat_l2 * l2s * 10) / 10,
+          cat_shrink_k: Math.round(activeModel.cat_shrink_k * sks * 10) / 10,
           evidence_k: Math.max(1, Math.round(activeModel.evidence_k * eks)),
-          odds_l2: Math.round(activeModel.odds_l2 * ols * 100) / 100,
-        });
+          odds_l2: oddsL2,
+        };
+        let om = oddsCache.get(oddsL2);
+        if (!om) {
+          om = fitTokenOdds(snapshot, m);
+          oddsCache.set(oddsL2, om);
+        }
+        const t = topSlugs(m, om);
         const overlap = t.filter((s) => base.includes(s)).length;
         if (overlap < minOverlap) {
           minOverlap = overlap;
-          worst = `ridge_l2 ${label(l2s)}, ev_k ${label(eks)}, odds_l2 ${label(ols)}`;
+          worst = `shrink_k ${label(sks)}, ev_k ${label(eks)}, odds_l2 ${label(ols)}`;
         }
         for (let i = 0; i < t.length; i++) {
           const j = base.indexOf(t[i]!);
@@ -197,7 +209,7 @@ const allKeptDualPassed =
 const rowsData = board.map((r) => {
   const p = bySlug.get(r.slug)!;
   const fm = farmMeta(p, r.model.age_days);
-  const econ = farmEconomics(r.implied_value_usd, r.tvl_usd, r.model.token_odds, fm, ECON_DEFAULTS);
+  const econ = farmEconomics(r.implied_value_usd, r.tvl_usd, fm, ECON_DEFAULTS);
   return {
     rank: r.rank,
     slug: r.slug,
@@ -283,8 +295,8 @@ function copyFiles(from: string, to: string): string[] {
 
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} images; need at least 3\n`);
+if (shots.length < 3 || shots.length > SCREENSHOT_CAPS.max) {
+  process.stderr.write(`token radar: screenshots/ holds ${shots.length} images; need 3..${SCREENSHOT_CAPS.max}\n`);
   process.exit(1);
 }
 for (const name of shots) {
@@ -315,15 +327,17 @@ const farmCounts = {
   THIN: rowsData.filter((r) => r.econ_default.verdict === 'THIN').length,
   SKIP: rowsData.filter((r) => r.econ_default.verdict === 'SKIP').length,
 };
+const uniqueHrs = new Set(rowsData.map((r) => r.econ_default.hours.toFixed(2))).size;
+const uniqueGas = new Set(rowsData.map((r) => r.econ_default.fees_usd.toFixed(2))).size;
 
-const vKept = backtest.value_ladder.find((r) => r.term.includes('radar-6.0'))!;
+const vKept = backtest.value_ladder.find((r) => r.term.includes('radar-7.0'))!;
 const oKept = backtest.odds_ladder.filter((r) => r.status === 'kept').slice(-1)[0]!;
 const rc = backtest.range_coverage;
 process.stdout.write(
   `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${board.length} ranked (${screening.funnel.watchlist_covered}/${screening.funnel.watchlist_size} wl, ${screening.funnel.excluded} excl), ` +
-    `beta=${calibration.beta}(Huber=${calibration.huber_beta}) LOO=r${vKept.loo_rmse}/x${vKept.loo_med_miss} WF=r${vKept.wf_rmse}/x${vKept.wf_med_miss} ` +
+    `beta=${calibration.beta}(Huber=${calibration.huber_beta}) LOO=x${vKept.loo_med_miss}/r${vKept.loo_rmse} WF=x${vKept.wf_med_miss}/r${vKept.wf_rmse} ` +
     `RH=${rc.loo_in_p25_p75}/${rc.loo_in_p10_p90}%(WF:${rc.wf_in_p25_p75}/${rc.wf_in_p10_p90}%) ` +
     `OddsAUC=${oKept.cv10_auc}/${oKept.wf_auc} Brier=${oKept.cv10_brier}/${oKept.wf_brier} boot=${bootstrap.runs} ` +
     `ctrl=x${backtest.neg_control.shuffled_tvl_loo_miss}(${backtest.neg_control.passed ? 'ok' : 'fail'}) ` +
-    `farm=${farmCounts.FARM}F/${farmCounts.THIN}T/${farmCounts.SKIP}S seal=${boardSeal}\n`,
+    `farm=${farmCounts.FARM}F/${farmCounts.THIN}T/${farmCounts.SKIP}S(${uniqueHrs}h/${uniqueGas}g) seal=${boardSeal}\n`,
 );

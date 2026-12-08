@@ -1,38 +1,43 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Launch Radar — pre-token protocols ranked by Joint Ridge TVL^β, peer odds AUC &amp; costed farm EV</title>
-<link rel="stylesheet" href="app.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Launch Radar — Expected Launch Value (Value × Odds) &amp; Costed Farm EV</title>
+  <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="sweep" aria-hidden="true"></span>
-    <div>
-      <h1>LAUNCH&nbsp;RADAR</h1>
-      <p class="sub">Pre-token protocols ranked by implied launch value · <span id="modelver"></span> · Joint Ridge TVL^β (tested vs Huber, 2-test gated) · peer odds AUC · 200-refit bootstrap rank ranges · costed farm EV</p>
+  <header class="topbar">
+    <div class="top-row">
+      <div class="brand">
+        <span class="sweep" aria-hidden="true"></span>
+        <div>
+          <h1>LAUNCH RADAR</h1>
+          <p class="sub">Pre-token protocols ranked by expected launch value (If launched × Peer odds) · <span id="modelver"></span></p>
+        </div>
+      </div>
+      <div class="topmeta" id="topmeta"></div>
     </div>
-  </div>
-  <div class="topmeta" id="topmeta"></div>
-  <div class="navrow">
-    <nav class="tabs" aria-label="Views">
-      <a href="#board" data-tab="board">Board</a>
-      <a href="#method" data-tab="method">Methodology</a>
-    </nav>
-    <div class="top-actions">
-      <button id="pal-btn" class="btn pal-btn" type="button" title="Command palette (Ctrl/Cmd+K or /)">⌘K Palette</button>
+    <div class="navrow">
+      <nav class="tabs" aria-label="Views">
+        <a href="#board" data-tab="board">Board</a>
+        <a href="#method" data-tab="method">Methodology</a>
+      </nav>
+      <div class="top-actions">
+        <button id="pal-btn" class="btn pal-btn" type="button" title="Command palette (Ctrl/Cmd+K or /)">⌘K Palette</button>
+      </div>
     </div>
-  </div>
-</header>
-<main id="view" aria-busy="true"></main>
-<footer class="foot">
-  <p>Implied value is what a launch would be worth if it happened; token odds reflect peers' historical record, not a prediction. Every parameter, dual held-out test, and costed farm calculation reads one sealed snapshot with zero network calls.</p>
-</footer>
-<div id="pal-root"></div>
-<div id="toast" class="toast" role="status" aria-live="polite"></div>
-<script src="../data.js"></script>
-<script src="app.js"></script>
+  </header>
+
+  <main id="view" aria-busy="true"></main>
+
+  <footer class="foot">
+    <p>Expected launch value combines an out-of-sample calibrated valuation model (value if launched) with historical peer token-launch odds. Every figure and farm plan reads one sealed snapshot with zero network calls.</p>
+  </footer>
+
+  <div id="pal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="../data.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>

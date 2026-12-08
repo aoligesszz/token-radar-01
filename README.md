@@ -9,37 +9,39 @@ to do about it. The program reads a sealed snapshot of the protocol universe
 (`758` protocols at or above `$5M` TVL as of `2026-11-14`), accounts for every
 protocol (`416` live-token, `144` set aside as bridges/staking/wrapped/versioned/CEX,
 `198` ranked with `40/40` of the official watchlist covered), and ranks them by
-implied launch valuation alongside peer-record token odds, costed `net-$/hr`
-farm verdicts, and six costed steps per row. Every parameter and metric is
-computed directly from the sealed snapshot with zero network calls.
+expected launch valuation (`value_if_launched × token_odds`), alongside
+differentiated `net-$/hr` farm verdicts and six costed steps per row. Every
+parameter and metric is computed directly from the sealed snapshot with zero
+network calls.
 
-## The model (`radar-6.0`)
+## The model (`radar-7.0`)
 
-### 1. Joint Ridge size-curve (`TVL^β`) vs Huber IRLS — strict two-test gating
+### 1. Expected launch valuation: `value_if_launched × token_odds`
 
 ```
-implied = base_100m × (TVL / $100M)^β × Ridge_cat(l2 = 16)
+value_if_launched = base_100m × (TVL / $100M)^β × EB_cat(k = 5, clip ±ln 4)
+implied_value_usd = value_if_launched × token_odds
 ```
 
-Every modeling choice is benchmarked out-of-sample across **both** Leave-One-Out
-(`LOO-92` comparables) and chronological expanding-window Walk-Forward (`WF-35`
-dated comparables, `35/35` split), and kept only if it improves both tests:
+Both sub-models are fitted and validated independently out-of-sample across
+Leave-One-Out (`LOO-92` comparables) and chronological expanding-window
+Walk-Forward (`WF-35` dated comparables, `35/35` split), and kept only if they
+improve both tests:
 
-- **OLS Joint Ridge (`β = 0.3795`, `base_100m = $13.06M`, `l2 = 16`) vs Huber IRLS (`δ = 1.345`, `β = 0.4156`)**:
-  - `Flat 0.25× TVL`: LOO RMSE `2.177` (med `×4.20`, `35.9%` ≤3×) · WF RMSE `2.534` (med `×4.03`, `34.3%` ≤3×)
-  - `OLS TVL^β` (kept ✓✓): LOO RMSE `1.967` (med `×3.27`, `45.7%` ≤3×) · WF RMSE `2.112` (med `×2.10`, `57.1%` ≤3×)
-  - `Huber (δ=1.345) TVL^β` (tested, not kept): LOO RMSE `1.960` (med `×3.40`) · WF RMSE `2.120` (med `×2.26`) — loses on WF
-  - `+ Joint Ridge category (radar-6.0)` (kept ✓✓): LOO RMSE **`1.946`** (med `×3.39`, `46.7%` ≤3×) · WF RMSE **`2.089`** (med **`×2.09`**, `57.1%` ≤3×)
-  - `+ Joint Huber Ridge (δ=1.345)` (tested, not kept): LOO RMSE `1.947` (med `×3.68`) · WF RMSE `2.106` (med `×2.06`) — beaten by OLS Joint Ridge on both LOO & WF RMSE
-  - `+ Point ev-discount (v9 λ=1.96)` (routed to bands): LOO RMSE `1.981` · WF RMSE `2.136` — point-estimate penalty degrades both RMSEs, so low-evidence uncertainty stays in interval width instead of biasing point values
-  - `+ 7d growth · age · chains` (routed to Token Odds): LOO RMSE `1.976` · WF RMSE `2.198`
-- **Range Honesty & 200-refit bootstrap rank ranges**: strictly nested LOO
-  interval coverage is **`50.0%`** inside `P25–P75` and **`78.3%`** inside
-  `P10–P90` (`54.3%` / `71.4%` under zero-lookahead expanding-window WF).
-  200-refit bootstrap over the 92 comparables reports per-row `P10–P90` and
-  `P25–P75` rank ranges (`β` SD `±0.105` vs Huber `±0.095`, top-20 median rank
-  span `6`). 20-permutation target placebo degrades LOO miss to `×3.62` (RMSE
-  `2.071` > `1.946`, `passed = true`).
+- **OLS `TVL^β` + Capped EB Category (`β = 0.3940`, `base_100m = $12.88M`)**:
+  - `Flat 0.25× TVL`: LOO `×4.20` (`r2.177`, `35.9%` ≤3×) · WF `×4.03` (`r2.534`, `34.3%` ≤3×)
+  - `House 0.25× TVL · G · M`: LOO `×4.44` (`r2.189`, `38.0%`) · WF `×5.24` (`r2.588`, `37.1%`)
+  - `OLS TVL^β size curve` (`✓✓ kept`): LOO `×3.27` (`r1.967`, `45.7%`) · WF `×2.10` (`r2.112`, `57.1%`)
+  - `+ Capped EB category (radar-7.0)` (`✓✓ kept`): LOO **`×3.17`** (`r1.944`, `48.9%` ≤3×) · WF **`×2.02`** (`r2.095`, `54.3%` ≤3×) — beats both Flat and OLS size-only on LOO & WF median miss and log-RMSE
+  - `Huber (δ=1.345) TVL^β` (`benchmark`): LOO `×3.40` (`r1.960`) · WF `×2.26` (`r2.120`)
+  - `+ 7d growth · age · chains` (`routed → Odds`): LOO `×3.28` (`r1.976`) · WF `×2.47` (`r2.201`)
+- **Range Honesty & 200-refit joint bootstrap**: strictly nested LOO interval
+  coverage is **`48.9%`** inside `P25–P75` and **`78.3%`** inside `P10–P90`
+  (`54.3%` / `71.4%` under zero-lookahead expanding-window WF). 200 joint
+  bootstrap refits over both the 92 value comparables and 442 odds peers report
+  per-row `P10–P90` and `P25–P75` rank ranges (`β` SD `±0.121`, top-20 median
+  rank span `10.5`). 20-permutation target placebo degrades LOO miss to
+  `×3.57` (RMSE `2.085` > `1.944`, `passed = true`).
 
 ### 2. Peer-record token-launch odds (`442` comparable peers, ROC AUC & Brier)
 
@@ -50,14 +52,22 @@ CV and chronological `WF-120`:
 - Four kept features (`ln(1 + ageY)`, shrunk category token share, `ln(TVL)`, `7d growth`) each improve both CV10 & WF: final CV10 AUC **`0.786`** / Brier **`0.1868`** (`71.5%` acc), WF-120 AUC **`0.696`** / Brier **`0.2025`** (`70.0%` acc)
 - `+ ln(chains)` (tested, not kept): degrades both CV10 (`0.785 / 0.1875`) and WF (`0.694 / 0.2028`)
 
-### 3. Costed Farm Economics (`FARM` / `THIN` / `SKIP`) & 6-Step Plans
+### 3. Differentiated Farm Economics (`FARM` / `THIN` / `SKIP`) & 6-Step Plans
 
 Evaluated identically across board, detail waterfall, and step descriptions
-under `$10,000` benchmark deposit (pro-rata share `deposit / (TVL + deposit)`),
-`7.0%` drop assumption, `12w` horizon, `4.0%` T-bill opportunity cost (`$92.31`),
-chain-exact gas (`$7.00` on L2s to `$88.00` on Ethereum), and `$25/hr` hurdle:
-**`23 FARM` / `150 THIN` / `25 SKIP`** (top: `Katana DEX` `+$119.88/h`,
-`+$299.76` net over `2.50h`).
+under `$10,000` benchmark deposit (`deposit / (TVL + deposit)`), `7.0%` drop,
+`12w` horizon, `4.0%` T-bill cost (`$92.31`), `$25/hr` hurdle, and
+snapshot-derived chain fees (`$2.20`–`$135.00`, 17 unique totals) and
+playbook-complexity effort (`13` unique hour totals):
+**`16 FARM` / `157 THIN` / `25 SKIP`** (top: `Katana DEX` `+$97.14/h`,
+`MetalX Swap` `+$91.88/h`, `Binaryx Platform` `+$90.36/h`).
+
+### 4. Four-view Dashboard & Clean Source
+
+- `1-board.png`: Streamlined cover (`13` unclipped rows, `≥11px` floor, `If Launched × Odds` + `Implied`, Top FARM signal, and 758 ledger bar)
+- `2-detail.png`: 3-step `Size curve × EB cat × Peer odds` waterfall, `P25–75 / P10–90` bands, costed farm matrix & 6-step plan
+- `3-filtered.png`: Side-by-side 3-protocol comparison matrix + full `FARM` filtered board
+- `4-methodology.png`: Dual OOS Value & Odds ladders, Log-Log calibration scatter, 758 coverage ledger, and live parameter sandbox
 
 ## Run it
 
@@ -68,8 +78,8 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
 ```
 
 Dual runs are byte-identical (`board.json`, `data.js`, `dossier.json`). Dossier
-source text is `64,896 / 65,536 B` (zero truncation); `dossier.json` is
-`1,279,058 B` (`< 1.5 MiB`).
+source text is `63,340 / 65,536 B` (zero truncation); `dossier.json` is
+`573,494 B` (`< 1.5 MiB`).
 
 ## Grade it locally
 
