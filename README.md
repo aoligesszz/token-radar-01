@@ -62,11 +62,11 @@ playbook-complexity effort (`13` unique hour totals):
 **`16 FARM` / `157 THIN` / `25 SKIP`** (top: `Katana DEX` `+$97.14/h`,
 `MetalX Swap` `+$91.88/h`, `Binaryx Platform` `+$90.36/h`).
 
-### 4. Four-view Dashboard & Clean Source
+### 4. Four-view Light Editorial Dashboard & Clean Source
 
-- `1-board.png`: Streamlined cover (`13` unclipped rows, `≥11px` floor, `If Launched × Odds` + `Implied`, Top FARM signal, and 758 ledger bar)
+- `1-board.png`: Light editorial cover (`13` unclipped rows, `≥11px` floor, `If Launched × Odds` + `Implied`, Top FARM signal, and 758 ledger bar)
 - `2-detail.png`: 3-step `Size curve × EB cat × Peer odds` waterfall, `P25–75 / P10–90` bands, costed farm matrix & 6-step plan
-- `3-filtered.png`: Side-by-side 3-protocol comparison matrix + full `FARM` filtered board
+- `3-filtered.png`: Side-by-side 3-protocol comparison matrix + `8` unclipped `FARM` filtered rows
 - `4-methodology.png`: Dual OOS Value & Odds ladders, Log-Log calibration scatter, 758 coverage ledger, and live parameter sandbox
 
 ## Run it
@@ -78,8 +78,8 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input <snapshot.json>
 ```
 
 Dual runs are byte-identical (`board.json`, `data.js`, `dossier.json`). Dossier
-source text is `63,340 / 65,536 B` (zero truncation); `dossier.json` is
-`573,494 B` (`< 1.5 MiB`).
+source text is `64,707 / 65,536 B` (zero truncation); `dossier.json` is
+`768,528 B` (`< 1.5 MiB`).
 
 ## Grade it locally
 

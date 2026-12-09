@@ -1,4 +1,4 @@
-/* Launch Radar v11 (radar-7.0): Expected launch value = value_if_launched x token_odds.
+/* Launch Radar v12 (radar-7.0): Light editorial UI; expected launch value = value_if_launched x token_odds.
  * Value_if_launched fits OLS TVL^beta + capped EB category shrinkage (k=5, +/-ln4);
  * token_odds fits L2-logistic peer launch odds over age, category rate, TVL, and 7d growth. */
 'use strict';
@@ -161,11 +161,11 @@ function renderBoardShell() {
   const cats = [...new Set(R.rows.map((r) => r.category || 'Uncategorised'))].sort();
   const chains = [...new Set(R.rows.flatMap((r) => r.chains))].sort();
   const segs = [
-    { n: f.watchlist_covered, c: '#34e58c', l: `WL ${f.watchlist_covered}` },
-    { n: f.rankable - f.watchlist_covered, c: '#52c8ff', l: `Early ${f.rankable - f.watchlist_covered}` },
-    { n: cal.global_comps, c: '#f5b841', l: `Comps ${cal.global_comps}` },
-    { n: f.live_token - cal.global_comps, c: '#4c6184', l: `Live ${f.live_token - cal.global_comps}` },
-    { n: f.excluded, c: '#ff7575', l: `Excl ${f.excluded}` },
+    { n: f.watchlist_covered, c: '#0f766e', l: `WL ${f.watchlist_covered}` },
+    { n: f.rankable - f.watchlist_covered, c: '#2563eb', l: `Early ${f.rankable - f.watchlist_covered}` },
+    { n: cal.global_comps, c: '#d97706', l: `Comps ${cal.global_comps}` },
+    { n: f.live_token - cal.global_comps, c: '#cbd5e1', l: `Live ${f.live_token - cal.global_comps}` },
+    { n: f.excluded, c: '#dc2626', l: `Excl ${f.excluded}` },
   ];
   const chks = [
     `✓ Recompute ${CHECK.matched}/${CHECK.total} (Launch×Odds=Implied)`,
@@ -308,8 +308,8 @@ function renderCalibrationScatter() {
   const py = (ly) => (H - pb - ((ly - y0) / (y1 - y0)) * (H - pt - pb)).toFixed(1);
   const yL = (lx, dq) => Math.log10(cal.base_100m * Math.pow(Math.pow(10, lx) / 1e8, cal.beta) * Math.exp(dq));
   const band = `${px(x0)},${py(yL(x0, cal.loo_q75))} ${px(x1)},${py(yL(x1, cal.loo_q75))} ${px(x1)},${py(yL(x1, cal.loo_q25))} ${px(x0)},${py(yL(x0, cal.loo_q25))}`;
-  const dots = pts.map((p) => `<circle cx="${px(Math.log10(p.t))}" cy="${py(Math.log10(p.m))}" r="2.7" fill="#52c8ff" fill-opacity=".75"/>`).join('');
-  return `<svg class="scat-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polygon points="${band}" fill="#f5b841" fill-opacity=".16"/><line x1="${px(x0)}" y1="${py(yL(x0, 0))}" x2="${px(x1)}" y2="${py(yL(x1, 0))}" stroke="#34e58c" stroke-width="2"/>${dots}<text x="${pl}" y="${H - 6}" fill="#a1b3cc" font-size="11" font-family="monospace">$5M TVL</text><text x="${W - pr}" y="${H - 6}" text-anchor="end" fill="#a1b3cc" font-size="11" font-family="monospace">$10B+ TVL · β=${cal.beta.toFixed(3)} (Huber ${cal.huber_beta.toFixed(3)})</text><text x="6" y="18" fill="#a1b3cc" font-size="11" font-family="monospace">Mcap</text></svg>`;
+  const dots = pts.map((p) => `<circle cx="${px(Math.log10(p.t))}" cy="${py(Math.log10(p.m))}" r="2.8" fill="#2563eb" fill-opacity=".72"/>`).join('');
+  return `<svg class="scat-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><polygon points="${band}" fill="#0f766e" fill-opacity=".12"/><line x1="${px(x0)}" y1="${py(yL(x0, 0))}" x2="${px(x1)}" y2="${py(yL(x1, 0))}" stroke="#0f766e" stroke-width="2.2"/>${dots}<text x="${pl}" y="${H - 6}" fill="#334155" font-size="11" font-family="sans-serif">$5M TVL</text><text x="${W - pr}" y="${H - 6}" text-anchor="end" fill="#334155" font-size="11" font-family="sans-serif">$10B+ TVL · β=${cal.beta.toFixed(3)} (Huber ${cal.huber_beta.toFixed(3)})</text><text x="6" y="18" fill="#334155" font-size="11" font-family="sans-serif">Mcap</text></svg>`;
 }
 
 function renderMethodologyView() {
